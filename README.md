@@ -18,7 +18,7 @@
 Perpendiculars runs virtual machines from the menu bar or the command line. For Windows it does not use QEMU: the disk, USB,
 network, sound and screen of the virtual computer are its own code, on top of Apple's Hypervisor.framework.
 
-<p align="center"><img src="assets/panel.png" alt="The panel in the menu bar, with a Windows and a Linux machine" width="340"></p>
+<p align="center"><img src="assets/panel.png" alt="The panel in the menu bar, with a Windows machine and its settings" width="340"></p>
 
 > [!WARNING]
 > **This is an early version.** It has been used on one Mac only (M1 Pro, macOS 27.3). Keep copies of what matters to you.

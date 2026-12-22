@@ -7,6 +7,10 @@ cargo test --workspace
 The tests need no entitlement and no guest: they run the real daemon with a fake engine.
 `crates/perp-hv/examples/holes.rs` checks shared memory with a tiny guest, and says how to run it.
 
+GitHub runs them for each change, without those that need the graphics card and without `a_thread_can_hurry_and_stop_it`, which
+asks macOS for a high priority and does not get it there. The same happens on any Mac with `taskpolicy -c utility`. Run that
+test on your own Mac when you change `perp-hv`.
+
 Some tests in `perp-direct3d` and `perp-gpu` use the real graphics card when `target/graphics` is there.
 
 ## Whole guests

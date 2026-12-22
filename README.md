@@ -25,8 +25,11 @@ network, sound and screen of the virtual computer are its own code, on top of Ap
 
 ## What works
 
-- **3D in Windows.** Direct3D 11 and Vulkan run on the Mac's graphics card, with a driver that Microsoft has signed.
+- **3D in Windows.** Direct3D 11 and 12, OpenGL 4.6 and Vulkan run on the Mac's graphics card, with a driver that Microsoft has
+  signed.
 - **Windows apps as Mac windows.** Each window by itself, among those of the Mac, and programs in Spotlight and the Dock.
+- **Animations made for these windows.** They open, close, zoom and go into the Dock the way Mac windows do, instead of with
+  Windows' own animations, and moving them is smooth at 120 Hz.
 - **One clipboard.** Text, formatted text, pictures and files, both ways.
 - **Your files in Windows.** The Mac as drive M:, read-only if you like, and "Open with Perpendiculars" in the Finder.
 - **A complete Windows 11 PC.** Secure Boot is on, and a TPM 2.0 is built in.
@@ -44,8 +47,9 @@ Measured on a MacBook Pro with M1 Pro (10 cores, 32 GB) and macOS 27.3. [How, an
 | Linux, from "start" to its first program | **0.3 s** |
 | Direct3D 11 in step with the screen | **120 pictures a second** |
 | From a key press in Notepad to the new picture | **13 to 32 ms** |
+| A Windows window behind the hand that moves it | **20 ms** |
 | Snapshot of a 64 GB Windows machine | **0.03 s** |
-| Tests | **329**, all without a guest |
+| Tests | **342**, all without a guest |
 
 ## Install
 
@@ -58,7 +62,7 @@ You need a Mac with Apple silicon and macOS 15 or later. For Windows, bring an I
 [Windows 11 for Arm](https://www.microsoft.com/software-download/windows11arm64) and your own licence.
 
 After installing Windows, open the disc "Perpendiculars Tools" in it and run **Set up**. That brings 3D, the clipboard, separate
-windows and drive M:. Everything else is in [the guide](docs/usage.md).
+windows and drive M:. After an update from 0.1.0, run it again to get OpenGL. Everything else is in [the guide](docs/usage.md).
 
 Or from the command line:
 

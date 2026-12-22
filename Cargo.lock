@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "perp-agent-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "perp-agent-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "perp-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "perp-agent-proto",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "perp-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "perp-devices"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nix",
  "tempfile",
@@ -1399,14 +1399,14 @@ dependencies = [
 
 [[package]]
 name = "perp-direct3d"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "perp-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "perp-hv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "perp-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "perp-config",
  "png",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "perp-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mio",
  "rustix 1.1.7",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "perp-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "perp-agent-proto",
  "perp-config",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "perp-smb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "perp-sound"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "perp-devices",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "perp-tpm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "libc",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "perp-vm-apple"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "clap",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "perp-vm-hv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acpi_tables",
  "clap",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "perp-vulkan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "libc",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "perpd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "perp-config",
  "perp-launcher",

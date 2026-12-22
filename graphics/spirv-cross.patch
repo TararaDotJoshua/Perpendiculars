@@ -1,0 +1,1373 @@
+diff --git a/spirv_cross.cpp b/spirv_cross.cpp
+index 2204e39..e4117c7 100644
+--- a/spirv_cross.cpp
++++ b/spirv_cross.cpp
+@@ -4741,6 +4741,46 @@ void Compiler::analyze_image_and_sampler_usage()
+ 	need_subpass_input = handler.need_subpass_input;
+ 	need_subpass_input_ms = handler.need_subpass_input_ms;
+ 
++	const auto visit_origins = [&](uint32_t id, const std::function<void(uint32_t)> &visit) {
++		std::unordered_set<uint32_t> seen;
++		SmallVector<uint32_t> todo;
++		todo.push_back(id);
++		while (!todo.empty())
++		{
++			uint32_t next = todo.back();
++			todo.pop_back();
++			if (!seen.insert(next).second)
++				continue;
++			visit(next);
++			auto itr = handler.dependency_hierarchy.find(next);
++			if (itr != end(handler.dependency_hierarchy))
++				for (uint32_t origin : itr->second)
++					todo.push_back(origin);
++		}
++	};
++	std::unordered_set<uint32_t> cast_variables;
++	for (uint32_t id : dref_handler.color_images)
++	{
++		auto sampled = dref_handler.sampled_images.find(id);
++		visit_origins(sampled == end(dref_handler.sampled_images) ? id : sampled->second, [&](uint32_t origin) {
++			auto *var = maybe_get<SPIRVariable>(origin);
++			if (var && comparison_ids.count(origin) && can_cast_to_depth_image(*var))
++				cast_variables.insert(origin);
++		});
++	}
++	if (!cast_variables.empty())
++	{
++		for (uint32_t id : cast_variables)
++			cast_depth_images.insert(id);
++		for (auto &dependency : handler.dependency_hierarchy)
++			visit_origins(dependency.first, [&](uint32_t origin) {
++				if (cast_variables.count(origin))
++					cast_depth_images.insert(dependency.first);
++			});
++		for (uint32_t id : cast_depth_images)
++			comparison_ids.erase(id);
++	}
++
+ 	// Forward information from separate images and samplers into combined image samplers.
+ 	for (auto &combined : combined_image_samplers)
+ 		if (comparison_ids.count(combined.sampler_id))
+@@ -4765,6 +4805,25 @@ bool Compiler::CombinedImageSamplerDrefHandler::handle(Op opcode, const uint32_t
+ 		dref_combined_samplers.insert(args[2]);
+ 		return true;
+ 
++	case OpSampledImage:
++		sampled_images[args[1]] = args[2];
++		return true;
++
++	case OpImageSampleImplicitLod:
++	case OpImageSampleExplicitLod:
++	case OpImageSampleProjImplicitLod:
++	case OpImageSampleProjExplicitLod:
++	case OpImageSparseSampleImplicitLod:
++	case OpImageSparseSampleExplicitLod:
++	case OpImageSparseSampleProjImplicitLod:
++	case OpImageSparseSampleProjExplicitLod:
++	case OpImageGather:
++	case OpImageSparseGather:
++	case OpImageFetch:
++	case OpImageSparseFetch:
++		color_images.insert(args[2]);
++		return true;
++
+ 	default:
+ 		break;
+ 	}
+diff --git a/spirv_cross.hpp b/spirv_cross.hpp
+index 2302316..9218e4f 100644
+--- a/spirv_cross.hpp
++++ b/spirv_cross.hpp
+@@ -981,6 +981,9 @@ protected:
+ 	uint32_t dummy_sampler_id = 0;
+ 
+ 	void analyze_image_and_sampler_usage();
++	// Whether an image used both with and without a comparison can be a colour image that is cast for the comparison.
++	virtual bool can_cast_to_depth_image(const SPIRVariable &) const { return false; }
++	std::unordered_set<uint32_t> cast_depth_images;
+ 
+ 	struct CombinedImageSamplerDrefHandler : OpcodeHandler
+ 	{
+@@ -991,6 +994,9 @@ protected:
+ 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
+ 
+ 		std::unordered_set<uint32_t> dref_combined_samplers;
++		// Images (or sampled images) read without a comparison, and the image that a sampled image is made of.
++		std::unordered_set<uint32_t> color_images;
++		std::unordered_map<uint32_t, uint32_t> sampled_images;
+ 	};
+ 
+ 	struct CombinedImageSamplerUsageHandler : OpcodeHandler
+diff --git a/spirv_glsl.cpp b/spirv_glsl.cpp
+index f9ce6cb..46bb501 100644
+--- a/spirv_glsl.cpp
++++ b/spirv_glsl.cpp
+@@ -20139,6 +20139,11 @@ StorageClass CompilerGLSL::get_expression_effective_storage_class(uint32_t ptr)
+ 	bool forced_temporary = ir.ids[ptr].get_type() == TypeExpression && !get<SPIRExpression>(ptr).access_chain &&
+ 	                        (forced_temporaries.count(ptr) != 0 || forwarded_temporaries.count(ptr) == 0);
+ 
++	// The variable may only hold the address.
++	auto &pointer_type = expression_type(ptr);
++	if (pointer_type.pointer && pointer_type.storage == StorageClassPhysicalStorageBuffer)
++		return StorageClassPhysicalStorageBuffer;
++
+ 	if (var && !forced_temporary)
+ 	{
+ 		if (variable_decl_is_remapped_storage(*var, StorageClassWorkgroup))
+diff --git a/spirv_msl.cpp b/spirv_msl.cpp
+index 2b29111..d4d11c5 100644
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -1329,7 +1329,6 @@ void CompilerMSL::build_implicit_builtins()
+ 		set_extended_decoration(var_id, SPIRVCrossDecorationResourceIndexPrimary,
+ 		                       msl_options.xfb_buffer_index);
+ 		xfb_buffer_id = var_id;
+-		printf("xfb_buffer_id = %u\n", var_id);
+ 	}
+ 
+ 	if (needs_msl_subgroup_size)
+@@ -1859,6 +1858,10 @@ static int vertex_count_in_primitive(CompilerMSL::Options::PrimitiveTopology top
+ 		return 2;
+ 	else if (top == CompilerMSL::Options::PrimitiveTopology::Points)
+ 		return 1;
++	else if (top == CompilerMSL::Options::PrimitiveTopology::LinesAdjacency)
++		return 4;
++	else if (top == CompilerMSL::Options::PrimitiveTopology::TrianglesAdjacency)
++		return 6;
+ 
+ 	return 0;
+ }
+@@ -1919,393 +1922,386 @@ int CompilerMSL::get_primitive_vertex_count()
+ 	if (execution.flags.get(ExecutionModeInputLines))
+ 		return 2;
+ 	if (execution.flags.get(ExecutionModeInputLinesAdjacency))
+-		return 2;
++		return 4;
+ 	if (execution.flags.get(ExecutionModeTriangles))
+ 		return 3;
+ 	if (execution.flags.get(ExecutionModeInputTrianglesAdjacency))
+-		return 3;
++		return 6;
+ 
+ 	return 1;
+ }
+ 
++// The vertex half hands its results to the geometry half in numbered places, so the two agree without knowing each
++// other's structures. Place 0: position, 1: point size, 2-3: clip distances, 4-5: cull distances, from 6: locations.
++static const uint32_t kPayloadFirstLocation = 6;
++
+ void CompilerMSL::emit_mesh_wrapper()
+ {
+ 	auto &execution = get_entry_point();
++	bool is_vertex = execution.model == ExecutionModelVertex;
++	assert(is_vertex || execution.model == ExecutionModelGeometry);
+ 
+-	if (execution.model == ExecutionModelVertex)
+-	{
+-		auto out_var_type = get_variable_data_type(get<SPIRVariable>(stage_out_var_id));
+-
+-		// Emit the payload struct
+-		statement("struct Payload");
+-		begin_scope();
+-		statement(join(type_to_glsl(out_var_type), " vertices[", std::to_string(vertex_count_in_primitive(msl_options.input_primitive_type)), "];"));
+-		end_scope(";");
+-
+-		// Emit struct with info about the draw call.
+-		statement("struct DrawInfo");
+-		begin_scope();
+-
+-		statement("int32_t indexed;");
+-		statement("int32_t indexSize;");
+-		statement("int64_t indexBuffer;");
+-		statement("uint32_t vertexStrides[31];");
+-		statement("uint8_t topoStrip;");
+-
+-		end_scope(";");
+-
+-		// Object entry point.
+-		statement("[[object]]  void ", execution.name, "(object_data Payload &payload [[payload]], mesh_grid_properties meshGridProperties, constant DrawInfo *drawInfo [[buffer(", std::to_string(get_msl_options().draw_info_index),")]],");
+-
+-		bool vertex_bindings[32] = {false};
+-		for (auto si: inputs_by_location)
++	// Calls op(expression, vector type, place, component) for every vector of an interface structure.
++	using Op = std::function<void(const string &, const SPIRType &, uint32_t, uint32_t)>;
++	auto for_each_vector = [&](uint32_t var_id, bool per_vertex, const string &vertex, const Op &op) {
++		if (!var_id)
++			return;
++		auto &ib_type = get_variable_data_type(get<SPIRVariable>(var_id));
++		for (uint32_t i = 0; i < uint32_t(ib_type.member_types.size()); i++)
+ 		{
+-			if (si.second.builtin != spv::BuiltInMax) continue;
+-			vertex_bindings[si.second.binding] = true;
+-		}
++			const SPIRType *type = &get<SPIRType>(ib_type.member_types[i]);
++			if (per_vertex)
++				type = &get<SPIRType>(type->parent_type);
+ 
+-		for (int i = 0; i < 32; ++i)
+-		{
+-			if (!vertex_bindings[i]) continue;
+-			std::string binding = std::to_string(i);
+-			statement("device uchar *vb", binding, " [[buffer(", binding, ")]],");
+-		}
++			uint32_t place = 0, component = 0;
++			bool distances = false;
++			BuiltIn builtin = BuiltInMax;
++			if (is_member_builtin(ib_type, i, &builtin))
++			{
++				uint32_t index = has_member_decoration(ib_type.self, i, DecorationIndex) ?
++				                     get_member_decoration(ib_type.self, i, DecorationIndex) : 0;
++				if (builtin == BuiltInPosition)
++					place = 0;
++				else if (builtin == BuiltInPointSize)
++					place = 1;
++				else if (builtin == BuiltInClipDistance || builtin == BuiltInCullDistance)
++				{
++					place = (builtin == BuiltInClipDistance ? 2 : 4) + index / 4;
++					component = index % 4;
++					distances = true;
++				}
++				else
++					continue;
++			}
++			else if (has_member_decoration(ib_type.self, i, DecorationLocation))
++			{
++				place = kPayloadFirstLocation + get_member_decoration(ib_type.self, i, DecorationLocation);
++				if (has_member_decoration(ib_type.self, i, DecorationComponent))
++					component = get_member_decoration(ib_type.self, i, DecorationComponent);
++			}
++			else
++				continue;
+ 
+-		// Disable for_mesh_pipeline temporarily so that args get their [[attributes]].
+-		string object_arguments;
+-		msl_options.for_mesh_pipeline = false;
+-		if (msl_options.argument_buffers) {
+-			object_arguments = entry_point_args_argument_buffer(false, true);
++			std::function<void(const string &, const SPIRType &)> visit = [&](const string &name, const SPIRType &t) {
++				if (is_array(t))
++				{
++					uint32_t count = to_array_size_literal(t);
++					for (uint32_t j = 0; j < count; j++)
++						visit(join(name, "[", j, "]"), get<SPIRType>(t.parent_type));
++				}
++				else if (t.columns > 1)
++				{
++					SPIRType column = t;
++					column.columns = 1;
++					for (uint32_t j = 0; j < t.columns; j++)
++						visit(join(name, "[", j, "]"), column);
++				}
++				else
++				{
++					op(name, t, place, component);
++					if (!distances)
++						place++;
++					else if (++component == 4)
++					{
++						component = 0;
++						place++;
++					}
++				}
++			};
++			visit(join(to_name(var_id), ".", to_member_name(ib_type, i), vertex), *type);
+ 		}
+-		entry_point_args_discrete_descriptors(object_arguments);
+-		if (!object_arguments.empty()) object_arguments += ",";
+-
+-		statement(object_arguments);
+-		msl_options.for_mesh_pipeline = true;
+-
++	};
+ 
+-		statement("uint3 positionInGrid [[thread_position_in_grid]])");
++	auto vector_name = [](const char *scalar, uint32_t size) {
++		return size > 1 ? join(scalar, size) : string(scalar);
++	};
++	auto swizzle = [](uint32_t component, uint32_t size) {
++		return string(".") + string("xyzw").substr(component, std::min(size, 4 - component));
++	};
++	auto is_float = [](const SPIRType &type) {
++		return type.basetype == SPIRType::Float || type.basetype == SPIRType::Half;
++	};
+ 
++	// Both halves must see a payload of the same size, whatever else they use.
++	uint32_t places = kPayloadFirstLocation;
++	auto emit_payload = [&](uint32_t vertices) {
++		statement("struct Payload");
+ 		begin_scope();
+-
+-		if (msl_options.input_primitive_type == Options::PrimitiveTopology::TriangleStrip)
+-		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("int vertexCount = 3;");
+-		}
+-		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Triangles)
+-		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("if (drawInfo->topoStrip) startingIndex *= 3;");
+-			statement("int vertexCount = 3;");
+-		}
+-		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Lines)
+-		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("if (drawInfo->topoStrip) startingIndex *= 2;");
+-			statement("int vertexCount = 2;");
+-		}
+-		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::LineStrip)
+-		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("int vertexCount = 2;");
+-		}
+-		else if (msl_options.input_primitive_type == Options::PrimitiveTopology::Points)
+-		{
+-			statement("int startingIndex = positionInGrid.x;");
+-			statement("int vertexCount = 1;");
+-		}
+-		else
++		statement("uint primitive;");
++		statement("uint4 data[", places, "][", vertices, "];");
++		end_scope_decl();
++		statement("");
++	};
++	auto emit_call = [&](const string &first, const std::function<string(BuiltIn)> &builtin_value) {
++		string arguments = first;
++		auto add = [&](const string &argument) {
++			if (!arguments.empty())
++				arguments += ", ";
++			arguments += argument;
++		};
++		if (stage_in_var_id)
++			add(to_name(stage_in_var_id));
++		if (msl_options.argument_buffers)
++			for (uint32_t i = 0; i < kMaxArgumentBuffers; i++)
++				if (argument_buffer_ids[i])
++					add(to_name(argument_buffer_ids[i]));
++		// The same names as in entry_point_args_discrete_descriptors.
++		for (auto &resource : get_sorted_entry_point_args(false))
+ 		{
+-			SPIRV_CROSS_THROW("Input primitive type not supported");
++			auto &var = *resource.var;
++			auto &type = get_variable_data_type(var);
++			bool runtime_array = is_var_runtime_size_array(var);
++			if (resource.discrete_descriptor_alias)
++			{
++				if (resource.var == resource.discrete_descriptor_alias)
++					add(join("spvBufferAliasSet", get_decoration(var.self, DecorationDescriptorSet), "Binding",
++					         get_decoration(var.self, DecorationBinding)));
++			}
++			else if (runtime_array)
++				add(join("spvDescriptorSet", get_decoration(var.self, DecorationDescriptorSet), "Binding",
++				         get_decoration(var.self, DecorationBinding),
++				         type.basetype == SPIRType::SampledImage && resource.basetype == SPIRType::Sampler ? "Smplr" : ""));
++			else if (resource.basetype == SPIRType::Struct && ir.meta[type.self].members.empty())
++				continue;
++			else if (resource.basetype == SPIRType::Struct && !type.array.empty())
++			{
++				uint32_t size = get_resource_array_size(type, var.self);
++				for (uint32_t i = 0; i < size; i++)
++					add(join(resource.name, "_", i));
++			}
++			else
++			{
++				add(resource.plane > 0 ? join(resource.name, plane_name_suffix, resource.plane) : resource.name);
++				if (resource.basetype == SPIRType::Image && atomic_image_vars_emulated.count(var.self))
++					add(join(resource.name, "_atomic"));
++			}
+ 		}
++		ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
++			if (var.storage != StorageClassInput || !is_builtin_variable(var))
++				return;
++			auto type = get_variable_data_type(var).basetype;
++			auto builtin = BuiltIn(get_decoration(var_id, DecorationBuiltIn));
++			if (type == SPIRType::Struct || type == SPIRType::ControlPointArray || !active_input_builtins.get(builtin) ||
++			    !interface_variable_exists_in_entry_point(var_id) || !is_direct_input_builtin(builtin))
++				return;
++			add(builtin_value(builtin));
++		});
++		return join(execution.name, "(", arguments, ")");
++	};
++	// The resources, with their numbers.
++	auto resource_arguments = [&]() {
++		string arguments;
++		msl_options.for_mesh_pipeline = false;
++		if (msl_options.argument_buffers)
++			arguments = entry_point_args_argument_buffer(false, true);
++		entry_point_args_discrete_descriptors(arguments);
++		msl_options.for_mesh_pipeline = true;
++		if (!arguments.empty())
++			arguments += ", ";
++		return arguments;
++	};
+ 
+-		statement("int instanceIndex = positionInGrid.y;");
++	if (is_vertex)
++	{
++		int corners = vertex_count_in_primitive(msl_options.input_primitive_type);
++		for_each_vector(stage_out_var_id, false, "", [&](const string &, const SPIRType &, uint32_t place, uint32_t) {
++			places = std::max(places, place + 1);
++		});
++		emit_payload(corners);
+ 
+-		statement("for (int i = 0; i < vertexCount; ++i)");
++		statement("struct DrawInfo");
+ 		begin_scope();
+-		statement("uint vertexIndex;");
+-
+-		statement("if (drawInfo->indexed)");
++		statement("int32_t indexed;");
++		statement("int32_t indexSize;");
++		statement("int64_t indexBuffer;");
++		statement("uint32_t vertexStrides[31];");
++		statement("uint32_t vertexDivisors[31];");
++		statement("uint32_t perInstance;");
++		statement("int32_t firstVertex;");
++		statement("uint32_t firstInstance;");
++		statement("uint32_t primitives;");
++		statement("uint32_t invocations;");
++		statement("uint8_t strip;");
++		statement("uint8_t restart;");
++		statement("uint index(uint i) constant");
+ 		begin_scope();
+-
+-		statement(R"END(
+-		if (drawInfo->indexSize == 1) {
+-			vertexIndex = ((constant uchar *)drawInfo->indexBuffer)[startingIndex + i];
+-			if (vertexIndex == 0xff) {
+-				return;
+-			}
+-		} else if (drawInfo->indexSize == 2) {
+-			vertexIndex = ((constant ushort *)drawInfo->indexBuffer)[startingIndex + i];
+-			if (vertexIndex == 0xffff) {
+-				return;
+-			}
+-		} else {
+-			vertexIndex = ((constant uint *)drawInfo->indexBuffer)[startingIndex + i];
+-			if (vertexIndex == 0xffffffff) {
+-				return;
+-			}
+-		})END");
+-
++		statement("if (indexSize == 1) return ((constant uchar *)indexBuffer)[i];");
++		statement("if (indexSize == 2) return ((constant ushort *)indexBuffer)[i];");
++		statement("return ((constant uint *)indexBuffer)[i];");
+ 		end_scope();
+-		statement("else vertexIndex = startingIndex + i;");
++		statement("bool isCut(uint i) constant { return index(i) == (0xffffffffu >> (32 - 8 * indexSize)); }");
++		end_scope_decl();
++		statement("");
+ 
+-		if (stage_in_var_id)
+-		{
+-			auto in_var_type = get_variable_data_type(get<SPIRVariable>(stage_in_var_id));
+-			statement(type_to_glsl(in_var_type), " ", to_name(stage_in_var_id), ";");
++		bool vertex_bindings[32] = {};
++		for (auto &input : inputs_by_location)
++			if (input.second.builtin == BuiltInMax && input.second.binding < 32)
++				vertex_bindings[input.second.binding] = true;
++
++		statement("[[object]] void ", execution.name, "(object_data Payload &payload [[payload]], "
++		          "mesh_grid_properties meshGridProperties, constant DrawInfo &drawInfo [[buffer(",
++		          msl_options.draw_info_index, ")]],");
++		for (int i = 0; i < 32; i++)
++			if (vertex_bindings[i])
++				statement("const device uchar *vb", i, " [[buffer(", i, ")]],");
++		statement(resource_arguments(), "uint3 positionInGrid [[thread_position_in_grid]])");
++		begin_scope();
++		statement("uint primitive = positionInGrid.x;");
++		statement("uint instance = positionInGrid.y;");
++		statement("payload.primitive = primitive;");
++		if (corners > 1)
++		{
++			uint32_t step = corners == 6 ? 2 : 1;
++			statement("uint start = primitive * (drawInfo.strip ? ", step, " : ", corners, ");");
++			statement("bool odd = drawInfo.strip == 1 && (primitive & 1);");
++			if (corners == 3)
++				statement("uint center = 0;");
++			// Indices that end a strip. The first triangle after one is an even one again.
++			statement("if (drawInfo.strip && drawInfo.restart && drawInfo.indexed)");
++			begin_scope();
++			statement("for (uint i = 0; i < ", corners, "; i++) if (drawInfo.isCut(start + i)) return;");
++			if (corners == 3)
++			{
++				statement("if (drawInfo.strip == 2) { for (uint i = start; i > 0; i--) if (drawInfo.isCut(i - 1)) "
++				          "{ center = i; break; } }");
++				statement("else for (uint i = 1; i <= min(start, 256u); i++) if (drawInfo.isCut(start - i)) "
++				          "{ odd = (i - 1) & 1; break; }");
++			}
++			end_scope();
+ 		}
+-
+-		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var)
++		else
++			statement("uint start = primitive;");
++		statement("for (uint i = 0; i < ", corners, "; i++)");
++		begin_scope();
++		if (corners == 3)
++			statement("uint vertexIndex = drawInfo.strip == 2 ? (i == 2 ? center : start + 1 + i) : start + (odd && i ? 3 - i : i);");
++		else if (corners == 6)
+ 		{
+-			if (var.storage != StorageClassInput)
+-				return;
+-
+-			auto &type = get<SPIRType>(var.basetype);
+-			if (has_decoration(type.self, DecorationBlock))
+-				return;
+-
+-			if (!interface_variable_exists_in_entry_point(var.self))
+-				return;
+-
+-			if (is_hidden_variable(var, true))
+-				return;
+-
+-			if (is_builtin_variable(var))
+-				return;
+-
+-			uint32_t location = get_decoration(id, DecorationLocation);
++			statement("uint vertexIndex = start + i;");
++			statement("if (drawInfo.strip)");
++			begin_scope();
++			statement("bool last = primitive + 1 == drawInfo.primitives;");
++			statement("int across = odd ? 3 : last ? 5 : 6, next = !odd ? 3 : last ? 5 : 6;");
++			statement("int corners[6] = { odd ? 2 : 0, primitive ? -2 : 1, odd ? 0 : 2, across, 4, next };");
++			statement("vertexIndex = start + corners[i];");
++			end_scope();
++		}
++		else
++			statement("uint vertexIndex = start + i;");
++		statement("if (drawInfo.indexed) vertexIndex = drawInfo.index(vertexIndex);");
++		statement("vertexIndex += drawInfo.firstVertex;");
++		if (stage_in_var_id)
++			statement(type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_in_var_id))), " ",
++			          to_name(stage_in_var_id), " = {};");
+ 
++		for_each_vector(stage_in_var_id, false, "", [&](const string &name, const SPIRType &type, uint32_t place, uint32_t) {
+ 			LocationComponentPair key;
+-			key.location  = location;
++			key.location = place - kPayloadFirstLocation;
+ 			key.component = 0;
+-
+-			auto payload_it = inputs_by_location.find(key);
+-			if (payload_it == inputs_by_location.end())
++			auto input = inputs_by_location.find(key);
++			if (place < kPayloadFirstLocation || input == inputs_by_location.end() || !input->second.vecsize)
+ 				return;
+-
+-			auto variable = payload_it->second;
+-			std::string name = to_name(id);
+-
+-			SPIRType& parent_type = get<SPIRType>(type.parent_type);
+-			std::string parent_type_str = type_to_glsl(get<SPIRType>(type.parent_type), var.self);
+-			uint32_t load_elements = std::min<uint32_t>(variable.vecsize, parent_type.vecsize);
+-
+-			std::string type_name = get_variable_format_string(variable.format);
+-			std::string component = type_name + get_vertex_loader_component_suffix(load_elements);
+-			std::string packed = load_elements > 1 ? "packed_" : "";
+-
+-			std::string load_string =
+-			    "*(device " + packed + component + " *)(vb" +
+-			    std::to_string(variable.binding) + " + " +
+-			    std::to_string(variable.offset) +
+-			    " + vertexIndex * drawInfo->vertexStrides[" +
+-			    std::to_string(variable.binding) + "])";
+-
+-			auto loaded_type = parent_type;
+-			loaded_type.vecsize = load_elements;
+-			loaded_type.columns = 1;
+-
+-			std::string loaded_type_str = type_to_glsl(loaded_type);
+-			if (loaded_type_str != component)
+-				load_string = loaded_type_str + "(" + load_string + ")";
+-
+-			if (parent_type.basetype == SPIRType::Float)
+-				load_string = normalize_vertex_load(variable.format, variable.normalized, load_string);
+-			else if (parent_type.basetype == SPIRType::Half && variable.normalized)
+-			{
+-				auto float_type = loaded_type;
+-				float_type.basetype = SPIRType::Float;
+-				float_type.width = 32;
+-				load_string =
+-				    loaded_type_str + "(" +
+-				    normalize_vertex_load(
+-				        variable.format, true,
+-				        type_to_glsl(float_type) + "(" + load_string + ")") +
+-				    ")";
+-			}
+-
+-			if (load_elements != parent_type.vecsize)
++			auto &variable = input->second;
++			string binding = std::to_string(variable.binding);
++			string address = join("(vb", binding, " + ", variable.offset, " + (drawInfo.perInstance >> ", binding,
++			                      " & 1 ? drawInfo.firstInstance + (drawInfo.vertexDivisors[", binding,
++			                      "] ? instance / drawInfo.vertexDivisors[", binding, "] : 0) : vertexIndex) * "
++			                      "drawInfo.vertexStrides[", binding, "])");
++			uint32_t size = std::min(variable.vecsize, type.vecsize);
++			string value;
++			if (variable.stride == MSL_VERTEX_PACKING_10_10_10_2)
++				value = join("unpack_unorm10a2_to_float(*(const device uint *)", address, ")");
++			else
+ 			{
+-				load_string = parent_type_str + "(" + load_string;
+-				for (uint32_t i = load_elements; i < parent_type.vecsize; i++)
+-					load_string += (i == 3) ? ", 1" : ", 0";
+-				load_string += ")";
+-			}
+-
+-			statement(to_name(var.self), " = ", load_string, ";");
++				string loaded = vector_name(get_variable_format_string(variable.format), variable.vecsize);
++				value = join("*(const device ", variable.vecsize > 1 ? "packed_" : "", loaded, " *)", address);
++				value = join(vector_name(is_float(type) || variable.normalized ? "float" : "int", variable.vecsize), "(", value, ")");
++				value = normalize_vertex_load(variable.format, variable.normalized, value);
++				if (variable.stride == MSL_VERTEX_PACKING_BGRA)
++					value = join("(", value, ").zyxw");
++			}
++			if (size < variable.vecsize)
++				value = join("(", value, ")", swizzle(0, size));
++			for (uint32_t i = size; i < type.vecsize; i++)
++				value += i == 3 ? ", 1" : ", 0";
++			statement(name, " = ", vector_name(type_to_glsl(get<SPIRType>(type.self)).c_str(), 1), "(", value, ");");
+ 		});
+ 
+-		statement("payload.vertices[i] = ", execution.name, "(");
+-		bool need_comma = false;
+-		if (stage_in_var_id)
+-		{
+-			need_comma = true;
+-			statement(to_name(stage_in_var_id));
+-		}
+-
+-		if (msl_options.argument_buffers)
+-		{
+-			for (uint32_t i = 0; i < kMaxArgumentBuffers; i++)
++		string call = emit_call("", [&](BuiltIn builtin) -> string {
++			switch (builtin)
+ 			{
+-				uint32_t id = argument_buffer_ids[i];
+-				if (id == 0)
+-					continue;
+-
+-				statement(need_comma ? ", " : "", to_name(id));
+-				need_comma = true;
++			case BuiltInInstanceIndex: return "instance + drawInfo.firstInstance";
++			case BuiltInInstanceId: return "instance";
++			case BuiltInBaseInstance: return "drawInfo.firstInstance";
++			case BuiltInVertexIndex:
++			case BuiltInVertexId: return "vertexIndex";
++			case BuiltInBaseVertex: return "drawInfo.firstVertex";
++			default: return "0";
+ 			}
+-		}
+-
+-		auto resources = get_sorted_entry_point_args(false);
+-
+-		for (auto &resource : resources)
++		});
++		if (stage_out_var_id)
+ 		{
+-			statement(need_comma ? ", " : "", resource.name);
+-			need_comma = true;
++			string name = to_name(stage_out_var_id);
++			statement("auto ", name, " = ", call, ";");
++			for_each_vector(stage_out_var_id, false, "", [&](const string &from, const SPIRType &type, uint32_t place, uint32_t component) {
++				string value = is_float(type) ? join("as_type<", vector_name("uint", type.vecsize), ">(", vector_name("float", type.vecsize), "(", from, "))")
++				                              : join(vector_name("uint", type.vecsize), "(", from, ")");
++				statement("payload.data[", place, "][i]", swizzle(component, type.vecsize), " = ", value, ";");
++			});
+ 		}
+-		ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var)
+-		{
+-			if (var.storage == StorageClassInput && is_builtin_variable(var))
+-			{
+-				uint32_t builtin = get_decoration(var_id, DecorationBuiltIn);
+-
+-				switch (builtin)
+-				{
+-				case BuiltInInstanceIndex: {
+-					statement(need_comma ? ", " : "", "instanceIndex");
+-					need_comma = true;
+-					break;
+-				}
+-				case BuiltInBaseInstance: {
+-					statement(need_comma ? ", " : "", "0");
+-					need_comma = true;
+-					break;
+-				}
+-				case BuiltInVertexIndex: {
+-					statement(need_comma ? ", " : "", "vertexIndex");
+-					need_comma = true;
+-					break;
+-				}
+-				default: {
+-					statement(need_comma ? ", " : "", "0 /* Unhandled builtin ", builtin, " */");
+-					need_comma = true;
+-				} break;
+-				}
+-			}
+-		});
+-
+-		statement(");");
+-
++		else
++			statement(call, ";");
+ 		end_scope();
+-
+-		statement("meshGridProperties.set_threadgroups_per_grid(uint3(1, 1, 1));");
+-
++		statement("meshGridProperties.set_threadgroups_per_grid(uint3(drawInfo.invocations, 1, 1));");
+ 		end_scope();
+ 	}
+ 	else
+ 	{
+-		assert(execution.model == ExecutionModelGeometry);
+-
+-		// Emit the payload struct
+-		statement("struct Payload");
+-		begin_scope();
+-		statement("struct");
+-		begin_scope();
+-
+-		statement("struct ");
+-		begin_scope();
+-
+-		auto &ib_var = get<SPIRVariable>(stage_in_var_id);
+-		auto &ib_type = get_variable_data_type(ib_var);
+-
+-		msl_options.for_mesh_pipeline = false;
+-		int i = 0;
+-		for (auto &member : ib_type.member_types)
+-		{
+-			auto type = get<SPIRType>(member);
+-			auto parent = get<SPIRType>(type.parent_type);
+-			emit_struct_member(ib_type, type.parent_type, i);
+-			i++;
+-		}
+-		msl_options.for_mesh_pipeline = true;
+-
+-		int vertex_count = get_primitive_vertex_count();
+-
+-		end_scope_decl("in");
+-		end_scope_decl(join("vertices[", std::to_string(vertex_count), "]"));
+-		end_scope(";");
+-
+-		// Mesh entry point.
++		uint32_t corners = get_primitive_vertex_count();
++		for (auto &input : inputs_by_location)
++			if (input.second.builtin == BuiltInMax)
++				places = std::max(places, kPayloadFirstLocation + input.first.location + 1);
++		uint32_t used = places;
++		if (inputs_by_location.empty())
++			for_each_vector(stage_in_var_id, true, "", [&](const string &, const SPIRType &, uint32_t place, uint32_t) {
++				used = std::max(used, place + 1);
++			});
++		places = used;
++		emit_payload(corners);
+ 
+ 		statement("[[mesh]] void ", execution.name, "(mesh_stream_t::mesh_t outputMesh, const object_data Payload &payload [[payload]],");
+-
+-		// Geometry bindings
+-
+-		string mesh_arguments;
+-		msl_options.for_mesh_pipeline = false;
+-		if (msl_options.argument_buffers) {
+-			mesh_arguments = entry_point_args_argument_buffer(false, true);
+-		}
+-
+-		entry_point_args_discrete_descriptors(mesh_arguments);
+-		if (!mesh_arguments.empty()) mesh_arguments += ",";
+-
+-		statement(mesh_arguments);
+-		msl_options.for_mesh_pipeline = true;
+-
+-		statement("uint lid [[thread_index_in_threadgroup]], uint tid [[threadgroup_position_in_grid]])");
+-
++		statement(resource_arguments(), "uint invocation [[threadgroup_position_in_grid]])");
+ 		begin_scope();
+-
+-		auto in_var_type = get_variable_data_type(get<SPIRVariable>(stage_in_var_id));
+-		statement(type_to_glsl(in_var_type), " ", to_name(stage_in_var_id), ";");
+-
+-		statement("const unsigned long vertexCount = ", vertex_count,";");
+-		statement("for (unsigned long i = 0; i < vertexCount; ++i)");
+-		begin_scope();
+-
+-		statement("auto out = payload.vertices[i];");
+-
+-		ir.for_each_typed_id<SPIRVariable>([&](uint32_t id, SPIRVariable &var)
+-		{
+-			std::string name = to_name(id);
+-
+-			if (var.storage != StorageClassInput)
+-				return;
+-
+-			if (!interface_variable_exists_in_entry_point(var.self))
+-				return;
+-
+-			if (is_hidden_variable(var, true))
+-				return;
+-
+-			statement("if (i < sizeof(", name, ") / sizeof(", name, "[0]))");
+-			statement("\t", name, "[i] = out.", name, ";");
+-		});
+-
+-		end_scope();
+-
+-		statement(join(execution.name, "(outputMesh, ", to_name(stage_in_var_id)));
+-
+-		if (msl_options.argument_buffers)
++		if (stage_in_var_id)
+ 		{
+-			for (uint32_t i = 0; i < kMaxArgumentBuffers; i++)
++			statement(type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_in_var_id))), " ", to_name(stage_in_var_id), " = {};");
++			statement("for (uint i = 0; i < ", corners, "; i++)");
++			begin_scope();
++			for_each_vector(stage_in_var_id, true, "[i]", [&](const string &to, const SPIRType &type, uint32_t place, uint32_t component) {
++				// What the vertex shader does not write is zero.
++				if (place >= kPayloadFirstLocation && !inputs_by_location.empty())
++				{
++					bool written = false;
++					for (auto &input : inputs_by_location)
++						written = written || (input.second.builtin == BuiltInMax && input.first.location == place - kPayloadFirstLocation);
++					if (!written)
++						return;
++				}
++				string value = join("payload.data[", place, "][i]", swizzle(component, type.vecsize));
++				if (is_float(type))
++					value = join("as_type<", vector_name("float", type.vecsize), ">(", value, ")");
++				statement(to, " = ", type_to_glsl(get<SPIRType>(type.self)), "(", value, ");");
++			});
++			end_scope();
++		}
++		statement(emit_call("outputMesh", [&](BuiltIn builtin) -> string {
++			switch (builtin)
+ 			{
+-				uint32_t id = argument_buffer_ids[i];
+-				if (id == 0)
+-					continue;
+-
+-				statement(", ", to_name(id));
++			case BuiltInPrimitiveId: return "payload.primitive";
++			case BuiltInInvocationId: return "invocation";
++			default: return "0";
+ 			}
+-		}
+-
+-		auto resources = get_sorted_entry_point_args(false);
+-
+-		for (auto &resource : resources)
+-			statement(", ", resource.name);
+-
+-		statement(");");
++		}), ";");
+ 		end_scope();
+ 	}
+ }
+@@ -2326,7 +2322,8 @@ string CompilerMSL::compile()
+ 				auto &block = get<SPIRBlock>(block_id);
+ 				for (auto &inst : block.ops)
+ 				{
+-					if (inst.op == OpEmitVertex || inst.op == OpEndPrimitive)
++					if (inst.op == OpEmitVertex || inst.op == OpEndPrimitive ||
++					    inst.op == OpEmitStreamVertex || inst.op == OpEndStreamPrimitive)
+ 					{
+ 						functions_needing_mesh_stream.insert(func_id);
+ 						break;
+@@ -2538,11 +2535,14 @@ string CompilerMSL::compile()
+ 
+ 	if (execution.model == ExecutionModelGeometry)
+ 	{
++		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+ 		auto &entry_func = get<SPIRFunction>(ir.default_entry_point);
+ 
+ 		entry_func.fixup_hooks_in.push_back([=]()
+ 		{
+-			statement("mesh_stream_t meshStream(spvMeshOut, ", to_name(stage_out_var_id),", ", to_name(stage_out_mesh_primitive_var_id) ,");");
++			if (!stage_out_var_id)
++				statement("spvNoVertex spvNoOutput = {};");
++			statement("mesh_stream_t meshStream(spvMeshOut, ", stage_out_var_id ? to_name(stage_out_var_id) : string("spvNoOutput"), ", ", to_name(stage_out_mesh_primitive_var_id) ,");");
+ 		});
+ 	}
+ 
+@@ -2581,7 +2581,11 @@ string CompilerMSL::compile()
+ 			auto output_primitives = execution.output_primitives;
+ 			auto output_vertices   = execution.output_vertices;
+ 
+-			auto vertex_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_var_id)));
++			string vertex_type = "spvNoVertex";
++			if (stage_out_var_id)
++				vertex_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_var_id)));
++			else
++				statement("struct spvNoVertex { float4 gl_Position [[position]]; };");
+ 			auto prim_type = type_to_glsl(get_variable_data_type(get<SPIRVariable>(stage_out_mesh_primitive_var_id)));
+ 
+ 			string output_topology = "";
+@@ -4987,7 +4991,8 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch, bool
+ 		                               bi_type == BuiltInLayer || bi_type == BuiltInViewportIndex ||
+ 		                               bi_type == BuiltInBaryCoordKHR || bi_type == BuiltInBaryCoordNoPerspKHR ||
+ 		                               bi_type == BuiltInFragDepth ||
+-		                               bi_type == BuiltInFragStencilRefEXT || bi_type == BuiltInSampleMask;
++		                               bi_type == BuiltInFragStencilRefEXT || bi_type == BuiltInSampleMask ||
++		                               (bi_type == BuiltInPrimitiveId && storage == StorageClassOutput && get_execution_model() == ExecutionModelGeometry);
+ 
+ 		if (get_execution_model() == ExecutionModelGeometry)
+ 		{
+@@ -5643,7 +5648,8 @@ uint32_t CompilerMSL::ensure_correct_builtin_type(uint32_t type_id, BuiltIn buil
+ 	auto &pointee_type = get_pointee_type(type);
+ 
+ 	if ((builtin == BuiltInSampleMask && is_array(pointee_type)) ||
+-	    ((builtin == BuiltInLayer || builtin == BuiltInViewportIndex || builtin == BuiltInFragStencilRefEXT) &&
++	    ((builtin == BuiltInLayer || builtin == BuiltInViewportIndex || builtin == BuiltInFragStencilRefEXT ||
++	      (builtin == BuiltInPrimitiveId && get_execution_model() == ExecutionModelGeometry)) &&
+ 	     pointee_type.basetype != SPIRType::UInt))
+ 	{
+ 		uint32_t next_id = ir.increase_bound_by(is_pointer(type) ? 2 : 1);
+@@ -6824,7 +6830,7 @@ void CompilerMSL::emit_custom_templates()
+ 
+ 		case SPVFuncImplWriteXfb:
+ 			statement("template<metal::primitive_type Prim, typename Type>");
+-			statement("void spvWriteTranformFeedback(device uchar *xfbBuffer, uint32_t vertexIndex, Type value, uint32_t offset, uint32_t stride)");
++			statement("void spvWriteTranformFeedback(const device uchar *xfbBuffer, uint32_t vertexIndex, Type value, uint32_t offset, uint32_t stride)");
+ 			begin_scope();
+ 			statement("if (Prim == metal::primitive_type::point || Prim == metal::primitive_type::line || Prim == metal::primitive_type::triangle)");
+ 			begin_scope();
+@@ -6884,9 +6890,10 @@ void CompilerMSL::emit_custom_templates()
+ 			statement("currentVertexInPrimitive++;");
+ 			statement("if (currentVertexInPrimitive >= VperP())");
+ 			begin_scope();
++			statement("int odd = T == metal::topology::triangle && !(currentVertexInPrimitive & 1);");
+ 			statement("if (T == metal::topology::triangle) meshOut.set_index(currentIndex++, currentVertex-3);");
+-			statement("if (T == metal::topology::triangle || T == metal::topology::line) meshOut.set_index(currentIndex++, currentVertex-2);");
+-			statement("meshOut.set_index(currentIndex++, currentVertex-1);");
++			statement("if (T == metal::topology::triangle || T == metal::topology::line) meshOut.set_index(currentIndex++, currentVertex-2+odd);");
++			statement("meshOut.set_index(currentIndex++, currentVertex-1-odd);");
+ 			statement("meshOut.set_primitive(currentPrimitive++, primitiveData);");
+ 			end_scope();
+ 			end_scope();
+@@ -10150,7 +10157,8 @@ bool CompilerMSL::prepare_access_chain_for_scalar_access(std::string &expr, cons
+ 	// For packed types, we could technically omit this if we know the reference does not have to turn into a pointer
+ 	// of some kind, but that requires external analysis passes to figure out, and
+ 	// this case is likely rare enough that we don't need to bother.
+-	if (storage == StorageClassStorageBuffer || storage == StorageClassWorkgroup)
++	if (storage == StorageClassStorageBuffer || storage == StorageClassWorkgroup ||
++	    storage == StorageClassPhysicalStorageBuffer)
+ 	{
+ 		const char *addr_space = storage == StorageClassWorkgroup ? "threadgroup" : "device";
+ 		expr = join("((", addr_space, " ", type_to_glsl(type), "*)&", enclose_expression(expr), ")");
+@@ -10197,10 +10205,19 @@ void CompilerMSL::access_chain_internal_append_index(std::string &expr, uint32_t
+ 			bool is_runtime_array = is_runtime_size_array(*type);
+ 			bool is_fixed_array = is_array(*type) && !is_runtime_array;
+ 
++			// Without a size, there is nothing to check: for memory behind a plain address, and for the
++			// array that the buffers themselves are in.
++			string size_expr;
+ 			if (is_runtime_array || (is_fixed_array && !index_is_literal))
++				size_expr = get_robust_buffer_size_expression(expr, base, *type, *var);
++
++			if (!size_expr.empty())
+ 			{
+-				string count_expr = get_robust_buffer_array_length(*type, var->self);
++				string count_expr = get_robust_buffer_array_length(*type, size_expr);
+ 				string idx_expr = to_unpacked_expression(index, register_expression_read);
++				// It is in the text twice, so let it become a variable.
++				if (register_expression_read)
++					track_expression_read(index);
+ 
+ 				// Create clamped index: min(idx, max(count - 1, 0))
+ 				// For empty buffers (count=0), max ensures we get 0
+@@ -10370,13 +10387,12 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 				auto &loaded_type = get<SPIRType>(result_type);
+ 				// Generate a proper zero expression using type constructor
+ 				// to_zero_initialized_expression returns {} which doesn't work in ternary
+-				string zero_expr = join(type_to_glsl(loaded_type), "(0)");
++				bool is_plain = loaded_type.basetype != SPIRType::Struct && !is_array(loaded_type) && !is_pointer(loaded_type);
++				string zero_expr = join(type_to_glsl(loaded_type), is_plain ? "(0)" : "{}");
+ 
+ 				// Wrap the expression with a select: (in_bounds) ? loaded_value : zero
+ 				expr->expression = join("(", info.bounds_check_condition, " ? ", expr->expression, " : ", zero_expr, ")");
+ 			}
+-			// Remove from map to avoid double-processing
+-			robust_access_chains.erase(it);
+ 		}
+ 		break;
+ 	}
+@@ -10613,7 +10629,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			pending_robust_buffer_atomic_result_id = id;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_exchange", opcode, mem_sem, mem_sem, false, ptr, val);
+ 		pending_robust_buffer_atomic_result_id = 0;
+@@ -10648,7 +10663,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			pending_robust_buffer_atomic_result_id = id;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_compare_exchange_weak", opcode,
+ 		                    mem_sem_pass, mem_sem_fail, true,
+@@ -10686,7 +10700,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			pending_robust_buffer_atomic_result_id = id;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_load", opcode, mem_sem, mem_sem, false, ptr, 0);
+ 		pending_robust_buffer_atomic_result_id = 0;
+@@ -10718,7 +10731,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			auto &info = robust_it->second;
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 		emit_atomic_func_op(result_type, id, "atomic_store", opcode, mem_sem, mem_sem, false, ptr, val);
+ 		if (robust_atomic)
+@@ -10747,7 +10759,6 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			/* Emit bounds check: only perform atomic if index < count */                                        \
+ 			statement("if (", info.bounds_check_condition, ")");                                                 \
+ 			begin_scope();                                                                                       \
+-			robust_access_chains.erase(robust_it);                                                               \
+ 		}                                                                                                        \
+ 		emit_atomic_func_op(result_type, id, "atomic_fetch_" #op, opcode,                                        \
+ 		                    mem_sem, mem_sem, false, ptr, val,                                                   \
+@@ -10819,7 +10830,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			if (p_var && has_decoration(p_var->self, DecorationNonReadable))
+ 			{
+ 				unset_decoration(p_var->self, DecorationNonReadable);
+-				force_recompile();
++				force_recompile_guarantee_forward_progress();
+ 			}
+ 		}
+ 
+@@ -10909,7 +10920,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 		if (p_var && has_decoration(p_var->self, DecorationNonWritable))
+ 		{
+ 			unset_decoration(p_var->self, DecorationNonWritable);
+-			force_recompile();
++			force_recompile_guarantee_forward_progress();
+ 		}
+ 
+ 		bool forward = false;
+@@ -11285,6 +11296,8 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			robust_access_chains[result_id] = pending_robust_access_info;
+ 			pending_robust_access_info.valid = false;
+ 		}
++		else
++			robust_access_chains.erase(ops[1]);
+ 		break;
+ 	}
+ 
+@@ -11309,13 +11322,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			if (cont_type != SPIRBlock::ContinueNone && cont_type != SPIRBlock::ComplexLoop)
+ 			{
+ 				current_emitting_block->complex_continue = true;
+-				force_recompile();
++				force_recompile_guarantee_forward_progress();
+ 			}
+ 			// Emit bounds check: only store if index < count
+ 			statement("if (", info.bounds_check_condition, ")");
+ 			begin_scope();
+-			// Remove from map to avoid double-processing
+-			robust_access_chains.erase(robust_it);
+ 		}
+ 
+ 		if (needs_frag_discard_checks() &&
+@@ -11328,7 +11339,7 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 			if (cont_type != SPIRBlock::ContinueNone && cont_type != SPIRBlock::ComplexLoop)
+ 			{
+ 				current_emitting_block->complex_continue = true;
+-				force_recompile();
++				force_recompile_guarantee_forward_progress();
+ 			}
+ 			statement("if (!", builtin_to_glsl(BuiltInHelperInvocation, StorageClassInput), ")");
+ 			begin_scope();
+@@ -11750,16 +11761,20 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 	}
+ 
+ 	case OpEmitVertex:
++	case OpEmitStreamVertex:
+ 	{
+ 		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+-		statement("meshStream.EmitVertex();");
++		if (opcode == OpEmitVertex || evaluate_constant_u32(ops[0]) == 0)
++			statement("meshStream.EmitVertex();");
+ 		break;
+ 	}
+ 
+ 	case OpEndPrimitive:
++	case OpEndStreamPrimitive:
+ 	{
+ 		add_spv_func_and_recompile(SPVFuncImplEmitVertex);
+-		statement("meshStream.EndPrimitive();");
++		if (opcode == OpEndPrimitive || evaluate_constant_u32(ops[0]) == 0)
++			statement("meshStream.EndPrimitive();");
+ 		break;
+ 	}
+ 
+@@ -12666,7 +12681,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id,
+ 		exp += type_to_glsl(remapped_type);
+ 		exp += "*)";
+ 
+-		exp += "&";
++		if (!should_dereference(obj))
++			exp += "&";
+ 		exp += to_enclosed_expression(obj);
+ 	}
+ 
+@@ -13629,7 +13645,8 @@ string CompilerMSL::to_function_name(const TextureFunctionNameArguments &args)
+ 	}
+ 	else
+ 	{
+-		fname = to_expression(combined ? combined->image : img) + ".";
++		uint32_t image_id = combined ? uint32_t(combined->image) : uint32_t(img);
++		fname = (args.has_dref ? to_dref_image_expression(image_id, *args.base.imgtype) : to_expression(image_id)) + ".";
+ 
+ 		// Texture function and sampler
+ 		if (args.base.is_fetch)
+@@ -14861,11 +14878,56 @@ string CompilerMSL::get_robust_image_zero_value(const SPIRType &result_type, uin
+ 	}
+ }
+ 
+-string CompilerMSL::get_robust_buffer_array_length(const SPIRType &type, uint32_t var_id)
++// The size of the buffer that the access chain `expr` goes into, or nothing if it has none.
++string CompilerMSL::get_robust_buffer_size_expression(const string &expr, uint32_t base, const SPIRType &type,
++                                                      const SPIRVariable &var)
++{
++	if (expression_type(base).storage == StorageClassPhysicalStorageBuffer)
++		return "";
++
++	auto *element = &type;
++	while (is_array(*element) && element->parent_type)
++		element = &get<SPIRType>(element->parent_type);
++	bool array_of_buffers = has_decoration(element->self, DecorationBlock) ||
++	                        has_decoration(element->self, DecorationBufferBlock);
++	if (array_of_buffers)
++		return "";
++
++	auto &var_type = get_variable_data_type(var);
++	if (!is_array(var_type))
++		return to_buffer_size_expression(var.self);
++
++	// "name[index].member" has its size in "nameBufferSize[index]", or for a runtime array in
++	// "name.length(index)".
++	string name = to_expression(var.self);
++	size_t start = expr.compare(0, name.size(), name) == 0 ? name.size() : string::npos;
++	if (start == string::npos || start >= expr.size() || expr[start] != '[')
++		return "";
++	int depth = 0;
++	size_t end = start;
++	for (; end < expr.size(); end++)
++	{
++		if (expr[end] == '[')
++			depth++;
++		else if (expr[end] == ']' && --depth == 0)
++			break;
++	}
++	if (end >= expr.size())
++		return "";
++	string array_expr = expr.substr(start, end - start + 1);
++	if (is_var_runtime_size_array(var))
++	{
++		if (!msl_options.runtime_array_rich_descriptor)
++			return "";
++		return join(name, ".length(", array_expr.substr(1, array_expr.size() - 2), ")");
++	}
++	return to_buffer_size_expression(var.self) + array_expr;
++}
++
++string CompilerMSL::get_robust_buffer_array_length(const SPIRType &type, const string &size_expr)
+ {
+ 	if (is_runtime_size_array(type))
+ 	{
+-		string size_expr = to_buffer_size_expression(var_id);
+ 		uint32_t stride = get_decoration(type.self, DecorationArrayStride);
+ 		if (stride == 0 && type.parent_type)
+ 		{
+@@ -14881,7 +14943,6 @@ string CompilerMSL::get_robust_buffer_array_length(const SPIRType &type, uint32_
+ 		string declared_length = to_string(to_array_size_literal(type));
+ 		if (msl_options.robust_buffer_access2)
+ 		{
+-			string size_expr = to_buffer_size_expression(var_id);
+ 			if (!size_expr.empty())
+ 			{
+ 				uint32_t stride = get_decoration(type.self, DecorationArrayStride);
+@@ -17516,7 +17577,9 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
+ 				break;
+ 			}
+ 		}
+-		else if (var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer))
++		else if (var.storage == StorageClassOutput && has_decoration(var_id, DecorationXfbBuffer) &&
++		         get_execution_model() == ExecutionModelVertex && !msl_options.vertex_for_tessellation &&
++		         !msl_options.for_mesh_pipeline)
+ 		{
+ 			entry_func.fixup_hooks_out.push_back([=]() {
+ 				SPIRType type = get<SPIRType>(var.basetype);
+@@ -17525,8 +17588,6 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
+ 				if (type.basetype != SPIRType::Boolean && (is_vector(type) || is_matrix(type))) {
+ 					cast = "(packed_" + type_to_glsl(type, 0) + ")";
+ 				}
+-				if (get_execution_model() == ExecutionModelGeometry)
+-					statement("int gl_VertexIndex = 0; // HACK: not implemented for geometry shaders!");
+ 				statement("spvWriteTranformFeedback<metal::primitive_type::triangle>(" + to_name(xfb_buffer_id) + ", gl_VertexIndex, ", cast, to_expression(var_id), ", ",
+ 				std::to_string(get_decoration(var_id, DecorationOffset)),
+ 					", ", std::to_string(get_decoration(var_id, DecorationXfbStride)), ");");
+@@ -18871,7 +18932,7 @@ string CompilerMSL::image_type_glsl(const SPIRType &type, uint32_t id, bool memb
+ 
+ 	auto &img_type = type.image;
+ 
+-	if (is_depth_image(type, id))
++	if (depth_image_type_name || is_depth_image(type, id))
+ 	{
+ 		switch (img_type.dim)
+ 		{
+@@ -19643,7 +19704,7 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
+ 		if (is_mesh_shader())
+ 			break;
+ 		if (storage != StorageClassInput && current_function && (current_function->self == ir.default_entry_point) &&
+-		    !is_stage_output_builtin_masked(builtin))
++		    !is_stage_output_builtin_masked(builtin) && builtin != BuiltInCullDistance)
+ 		{
+ 			if (builtin_is_per_primitive_mesh_output(builtin) && get_execution_model() == ExecutionModelGeometry)
+ 				return stage_out_mesh_primitive_var_name + "." + CompilerGLSL::builtin_to_glsl(builtin, storage);
+@@ -19714,6 +19775,9 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
+ 		return "simd_is_helper_thread()";
+ 
+ 	case BuiltInPrimitiveId:
++		if (storage == StorageClassOutput && get_execution_model() == ExecutionModelGeometry && current_function &&
++		    current_function->self == ir.default_entry_point)
++			return stage_out_mesh_primitive_var_name + ".gl_PrimitiveID";
+ 		return "gl_PrimitiveID";
+ 
+ 	default:
+@@ -19798,6 +19862,7 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
+ 			else if (msl_options.is_macos() && !msl_options.supports_msl_version(2, 2))
+ 				SPIRV_CROSS_THROW("PrimitiveId on macOS requires MSL 2.2.");
+ 			return "primitive_id";
++		case ExecutionModelGeometry:
+ 		case ExecutionModelMeshEXT:
+ 			return "primitive_id";
+ 		default:
+@@ -20630,7 +20695,8 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
+ 		if (self.msl_options.robust_buffer_access2)
+ 		{
+ 			auto *var = self.maybe_get_backing_variable(ptr);
+-			if (var)
++			if (var && var->storage != StorageClassPushConstant &&
++			    self.expression_type(ptr).storage != StorageClassPhysicalStorageBuffer)
+ 			{
+ 				auto &var_type = self.get_variable_data_type(*var);
+ 				auto storage = var_type.storage;
+@@ -21324,6 +21390,29 @@ string CompilerMSL::to_zero_initialized_expression(uint32_t)
+ 	return "{}";
+ }
+ 
++bool CompilerMSL::can_cast_to_depth_image(const SPIRVariable &var) const
++{
++	const auto *type = &get<SPIRType>(var.basetype);
++	while (type->op != OpTypeImage && type->parent_type)
++		type = &get<SPIRType>(type->parent_type);
++	if (type->op != OpTypeImage || type->basetype != SPIRType::Image || type->image.dim == Dim3D || type->image.dim == Dim1D)
++		return false;
++	return get<SPIRType>(type->image.type).basetype == SPIRType::Float;
++}
++
++// The image, as a depth image for a comparison.
++string CompilerMSL::to_dref_image_expression(uint32_t img, const SPIRType &imgtype)
++{
++	if (!cast_depth_images.count(img))
++		return to_expression(img);
++
++	add_spv_func_and_recompile(SPVFuncImplTextureCast);
++	depth_image_type_name = true;
++	string type_name = image_type_glsl(imgtype, 0, false);
++	depth_image_type_name = false;
++	return join("spvTextureCast<", type_name, ">(", to_expression(img), ")");
++}
++
+ bool CompilerMSL::descriptor_set_is_argument_buffer(uint32_t desc_set) const
+ {
+ 	if (!msl_options.argument_buffers)
+@@ -21387,14 +21476,14 @@ void CompilerMSL::emit_argument_buffer_aliased_descriptor(const SPIRVariable &al
+ 		if (is_var_runtime_size_array(aliased_var))
+ 		{
+ 			// This becomes a plain pointer to spvDescriptor.
+-			name = join("reinterpret_cast<", descriptor_storage, " ",
+-			            type_name, ">(&",
++			name = join("(", descriptor_storage, " ",
++			            type_name, ")(&",
+ 			            unqualified_name, ")");
+ 		}
+ 		else
+ 		{
+-			name = join("reinterpret_cast<", descriptor_storage, " ",
+-			            type_name, " &>(",
++			name = join("(", descriptor_storage, " ",
++			            type_name, " &)(",
+ 			            unqualified_name, ");");
+ 		}
+ 	}
+@@ -21409,16 +21498,16 @@ void CompilerMSL::emit_argument_buffer_aliased_descriptor(const SPIRVariable &al
+ 
+ 		if (is_var_runtime_size_array(aliased_var))
+ 		{
+-			name = join("reinterpret_cast<",
+-			            type_to_glsl(var_type, aliased_var.self, true), " ", descriptor_storage, " *>(&",
++			name = join("(",
++			            type_to_glsl(var_type, aliased_var.self, true), " ", descriptor_storage, " *)(&",
+ 			            unqualified_name, ")");
+ 		}
+ 		else
+ 		{
+-			name = join(needs_post_cast_deref ? "*" : "", "reinterpret_cast<",
++			name = join(needs_post_cast_deref ? "*" : "", "(",
+ 			            type_to_glsl(var_type, aliased_var.self, true), " ", descriptor_storage, " ",
+ 			            ref_type,
+-			            ">(", unqualified_name, ");");
++			            ")(", unqualified_name, ");");
+ 		}
+ 
+ 		if (needs_post_cast_deref)
+diff --git a/spirv_msl.hpp b/spirv_msl.hpp
+index 94a23de..9b39f73 100644
+--- a/spirv_msl.hpp
++++ b/spirv_msl.hpp
+@@ -81,6 +81,9 @@ enum MSLShaderVariableRate
+ // After compilation, it is possible to query whether or not this location was used.
+ // If vecsize is nonzero, it must be greater than or equal to the vecsize declared in the shader,
+ // or behavior is undefined.
++// Vertex attributes with an order or packing of their own, in MSLShaderInterfaceVariable::stride.
++enum { MSL_VERTEX_PACKING_NONE = 0, MSL_VERTEX_PACKING_BGRA = 1, MSL_VERTEX_PACKING_10_10_10_2 = 2 };
++
+ struct MSLShaderInterfaceVariable
+ {
+ 	uint32_t location = 0;
+@@ -544,7 +547,7 @@ public:
+ 
+ 		enum class PrimitiveTopology
+ 		{
+-			Triangles, TriangleStrip, Lines, LineStrip, Points
++			Triangles, TriangleStrip, Lines, LineStrip, Points, LinesAdjacency, TrianglesAdjacency
+ 		} input_primitive_type;
+ 
+ 		// If set, manual fixups of gradient vectors for cube texture lookups will be performed.
+@@ -1158,7 +1161,9 @@ protected:
+ 	                                          const std::string &lod_expr, bool include_null_check = true);
+ 	std::string get_robust_image_zero_value(const SPIRType &result_type, uint32_t format_components);
+ 	// Robust buffer access helpers for robustBufferAccess2
+-	std::string get_robust_buffer_array_length(const SPIRType &type, uint32_t var_id);
++	std::string get_robust_buffer_array_length(const SPIRType &type, const std::string &size_expr);
++	std::string get_robust_buffer_size_expression(const std::string &expr, uint32_t base, const SPIRType &type,
++	                                              const SPIRVariable &var);
+ 
+ 	bool is_sample_rate() const;
+ 	bool is_intersection_query() const;
+@@ -1464,6 +1469,9 @@ protected:
+ 
+ 	void analyze_argument_buffers();
+ 	bool descriptor_set_is_argument_buffer(uint32_t desc_set) const;
++	bool can_cast_to_depth_image(const SPIRVariable &var) const override;
++	std::string to_dref_image_expression(uint32_t img, const SPIRType &imgtype);
++	bool depth_image_type_name = false;
+ 	const MSLResourceBinding &get_argument_buffer_resource(uint32_t desc_set, uint32_t arg_idx) const;
+ 	void add_argument_buffer_padding_buffer_type(SPIRType &struct_type, uint32_t &mbr_idx, uint32_t &arg_buff_index, MSLResourceBinding &rez_bind);
+ 	void add_argument_buffer_padding_image_type(SPIRType &struct_type, uint32_t &mbr_idx, uint32_t &arg_buff_index, MSLResourceBinding &rez_bind);

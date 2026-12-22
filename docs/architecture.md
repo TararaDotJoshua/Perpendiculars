@@ -26,6 +26,7 @@ app, perp ── socket ── perpd ── socket ── perp-vm-apple or perp-
 | `perp-devices` | Virtual hardware for Engine B: PCIe, NVMe, USB, sound, flash, screen, TPM registers and more |
 | `perp-gpu` | Draws for Engine B's guests with virglrenderer, and shows their screen with Metal |
 | `perp-vulkan` | Stands in front of MoltenVK and adds what OpenGL in Windows needs from it |
+| `graphics/` | Our changes to MoltenVK, SPIRV-Cross and vkd3d-proton, and the OpenGL driver that Windows sees |
 | `perp-direct3d` | Stands in front of DXMT and corrects how Windows programs share pictures |
 | `perp-smb` | Shows the Mac's files to Windows as a network drive |
 | `perp-sound` | Plays what Engine B's guests play on the Mac's sound output |
@@ -115,6 +116,19 @@ Other findings about the driver, which only a driver of our own could change:
 - It waits for answers by yielding 256 times and then sleeping, which takes at least 1 ms in Windows. Giving its threads a higher priority, or keeping a core busy, did not pay off.
 - Its own 120 Hz timer keeps an idle Windows at 10 to 17% of one efficiency core.
 - `npt_d3d11_texture_set_desc` is missing, and the card does not come back after Windows restarts the device.
+
+Direct3D 12 and OpenGL take longer ways, and end in the same MoltenVK:
+
+```
+Direct3D 12   driver ── render server ── vkd3d-proton ─────────────────────┐
+OpenGL        mesadrv.dll ── Mesa's Zink ── driver ── render server ── perp-vulkan ─┴─ MoltenVK ── Metal
+```
+
+- **MoltenVK** is UTM's, with our patches. Metal has no geometry shaders, so we turn them into its mesh shaders. Mesa and vkd3d-proton also needed provoking vertices, triangle fans, wireframes and logic operations. Some of this uses Metal functions that Apple does not document.
+- **vkd3d-proton** normally runs in Windows or Wine. Ours is a macOS library that the render server loads where it otherwise finds no Direct3D 12. It skips `perp-vulkan`, which hides something that it needs. The renderer does not tell Windows about Direct3D 12 by itself, so `perp-gpu` adds that to what the card says it can do.
+- **An OpenGL driver for every program.** Windows loads the library that the registry names under `OpenGLDrivers\MSOGL`, for Arm and Intel programs from the same place. `mesadrv.dll` is an ARM64X library: Arm programs see one that passes everything on to `mesadrv-arm64.dll`, and Intel programs one for `mesadrv-x64.dll`. The Vulkan loader comes with Windows. The graphics driver has no Vulkan for programs with 32 bits.
+- **OpenGL waited for Windows' clock.** The driver's short sleeps while it waits for the Mac took 16 ms each, and every picture that a program reads something from took two of them. `mesadrv.dll` asks for a finer clock, which Windows gives to that program only: 4 ms instead of 33 for a million triangles.
+- **Bounds checks** of buffers in all shaders, which Mesa turns on if it can, make shaders that read much from buffers 40% slower, and change none of our 45 checks. `perp-vulkan` hides the feature.
 
 ### Launchers
 

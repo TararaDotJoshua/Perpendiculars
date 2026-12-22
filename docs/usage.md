@@ -66,19 +66,23 @@ any command for scripts. Errors then go to standard error as JSON, with exit cod
 You need an installation disc for Windows 11 on Arm from Microsoft (an ISO file) and your own licence for Windows. Neither is part of Perpendiculars.
 
 After installing Windows, open the disc "Perpendiculars Tools" in it and run "Set up". That installs the
-graphics driver, adds the Mac's files as drive M:, sets the clock to follow the Mac, turns hibernation off, and
+graphics driver and OpenGL, adds the Mac's files as drive M:, sets the clock to follow the Mac, turns hibernation off, and
 starts the agent for clipboard, windows and programs. Windows Security may say that it checks the agent for some
 seconds, because it does not know the program. The agent
 updates itself with the app. The rest needs "Set up" again.
 
-- **3D**: Direct3D 11 and Vulkan go to the Mac's graphics card. Direct3D 12 does not. The
+- **3D**: Direct3D 11, Direct3D 12, OpenGL and Vulkan go to the Mac's graphics card. The
   desktop runs on it and follows the window's size. The driver is UTM's `viogpu3d`, signed by Microsoft, so Secure Boot stays on.
-- **OpenGL**: not part of the driver. A program gets it when Mesa's Zink (`opengl32.dll`) and the Vulkan
-  loader (`vulkan-1.dll`) are in its folder. That gives OpenGL 3.3, and with the environment variable
-  `MESA_GL_VERSION_OVERRIDE=4.6COMPAT` also 4.6 with tessellation, double precision and compute shaders.
-  **Geometry shaders fail with an error, and logic operations such as XOR are ignored.** Version 4.6 also lacks
-  buffer textures with three 32-bit parts and draw counts from a buffer, so programs that use them
-  without asking may draw wrongly. The first `glGetError` reports a lack of memory that means nothing.
+- **Direct3D 12** is new. Of vkd3d-proton's 599 tests, about 440 pass in Windows. Triangles, textures, compute and geometry
+  shaders work. Tessellation of rectangles and lines, ray tracing, video formats, and some ways to copy between pictures and
+  buffers do not, and a program that uses them can crash. Direct3D 11 and 12 cannot share a picture yet, which
+  browsers need for WebGPU. Edge does not offer it by itself. WebGL works.
+- **OpenGL**: "Set up" installs Mesa's Zink for all Arm and Intel programs. They get OpenGL 4.6 with geometry, tessellation and
+  compute shaders. `MESA_GL_VERSION_OVERRIDE` in a program's environment changes the version. Not right yet:
+  - What a program collects with transform feedback stays empty.
+  - Smooth lines have hard edges. Smoothing the whole picture (MSAA) works.
+  - Textures have no border in a colour of the program's choice, and buffer textures no format with three 32-bit parts.
+  - Programs with 32 bits only get Windows' own OpenGL 1.1, which draws on the processor.
 - **Mac files**: off at first. When on, any program in Windows can reach whatever you can on the Mac,
   and that includes malware. "Read only" keeps it from changing anything. For protected folders, macOS
   also wants Full Disk Access for the app. After turning it on while Windows runs, open drive M: once in

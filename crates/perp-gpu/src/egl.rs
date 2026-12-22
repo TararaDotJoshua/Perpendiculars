@@ -45,18 +45,22 @@ impl Display {
         self.display
     }
 
+    /// Null if there is none.
+    pub fn current(&self) -> Context {
+        // SAFETY: only returns a pointer.
+        unsafe { (self.egl.current_context)() }
+    }
+
     /// Null if this version is not available. The renderer then asks for an older one.
     pub fn create_context(&self, parameters: &ContextParameters) -> Context {
         let attributes = [0x3098, parameters.major, 0x30fb, parameters.minor, EGL_NONE];
+        let shared = if parameters.shared {
+            self.current()
+        } else {
+            null_mut()
+        };
         // SAFETY: the display and the configuration belong together, and the list ends.
-        unsafe {
-            let shared = if parameters.shared {
-                (self.egl.current_context)()
-            } else {
-                null_mut()
-            };
-            (self.egl.create_context)(self.display, self.config, shared, attributes.as_ptr())
-        }
+        unsafe { (self.egl.create_context)(self.display, self.config, shared, attributes.as_ptr()) }
     }
 
     /// # Safety

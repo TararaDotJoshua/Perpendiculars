@@ -69,7 +69,7 @@ perp start win
 
 ## What does not work yet
 
-- Direct3D 12, and OpenGL in most programs
+- Some parts of Direct3D 12 and OpenGL ([which ones](docs/usage.md#windows)), and OpenGL in 32-bit programs
 - Microphone, USB devices of the Mac, and printers
 - Suspending a machine to disk, and snapshots while it runs
 - Sound in Linux and macOS machines

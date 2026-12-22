@@ -38,7 +38,11 @@ struct Setup {
 }
 
 fn setup() -> Setup {
-    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(START), 1 << 20)]).unwrap();
+    setup_with(1 << 20)
+}
+
+fn setup_with(memory: usize) -> Setup {
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(START), memory)]).unwrap();
     let memory = Arc::new(memory);
     let (tell, finished) = channel();
     let tell: Finished = Box::new(move |timeline, ticket| {
@@ -146,6 +150,78 @@ fn keeps_pictures_as_they_are() {
 
 #[test]
 #[ignore = "started by `draws`"]
+fn stores_pictures_in_the_guest() {
+    const ROW: usize = 1024 * 4;
+    const LEN: u32 = 640 * ROW as u32;
+    const PIECES: [(u64, u32); 2] = [(START + 0x40_0000, 1001), (START + 0x50_0000, 0x28_0000)];
+    let mut setup = setup_with(8 << 20);
+    // Blue or red first, with and without opacity.
+    for (id, format) in (1..).zip([1, 2, 67, 134]) {
+        let picture = Texture {
+            format,
+            width: 1024,
+            height: 640,
+            flags: 0,
+            ..PICTURE
+        };
+        let pixels: Vec<u8> = (0..LEN).map(|at| (at * 7 / 3 + format) as u8).collect();
+        let memory = setup.memory.clone();
+        let renderer = &mut setup.renderer;
+        memory.write_slice(&pixels, GuestAddress(START)).unwrap();
+        renderer.create_texture(id, &picture).unwrap();
+        renderer
+            .attach_backing(id, &backing(&[(START, LEN)]))
+            .unwrap();
+        let whole = Transfer {
+            size: [1024, 640, 1],
+            ..Transfer::default()
+        };
+        renderer.load(id, 0, &whole).unwrap();
+        renderer.detach_backing(id);
+        renderer.attach_backing(id, &backing(&PIECES)).unwrap();
+        // We do the large one, and the renderer the small one. Both leave room between the rows.
+        for (width, height) in [(1000, 600), (100, 90)] {
+            for (address, len) in PIECES {
+                let nothing = vec![0; len as usize];
+                memory.write_slice(&nothing, GuestAddress(address)).unwrap();
+            }
+            let part = Transfer {
+                start: [10, 20, 0],
+                size: [width, height, 1],
+                stride: ROW as u32,
+                offset: 48,
+                ..Transfer::default()
+            };
+            renderer.store(id, 0, &part).unwrap();
+            let mut stored = Vec::new();
+            for (address, len) in PIECES {
+                let mut piece = vec![0; len as usize];
+                memory
+                    .read_slice(&mut piece, GuestAddress(address))
+                    .unwrap();
+                stored.append(&mut piece);
+            }
+            assert_eq!(stored[..48], [0; 48]);
+            let len = width as usize * 4;
+            for row in 0..height as usize {
+                let wanted = &pixels[(20 + row) * ROW + 40..][..len];
+                let (stored, room) = stored[48 + row * ROW..][..ROW].split_at(len);
+                for (pixel, wanted) in stored.chunks(4).zip(wanted.chunks(4)) {
+                    assert_eq!(pixel[..3], wanted[..3], "format {format}, row {row}");
+                }
+                assert!(room.iter().all(|&byte| byte == 0));
+            }
+            let far = Transfer {
+                offset: 0x28_0000,
+                ..part
+            };
+            assert_eq!(renderer.store(id, 0, &far), Err(Refused));
+        }
+    }
+}
+
+#[test]
+#[ignore = "started by `draws`"]
 fn refuses_places_outside_of_the_memory() {
     let mut setup = setup();
     let renderer = &mut setup.renderer;
@@ -179,6 +255,12 @@ fn runs_contexts_of_every_kind() {
         let data = setup.renderer.capset(set.id, set.version).unwrap();
         assert_eq!(data.len(), set.size as usize);
         assert!(data.iter().any(|&byte| byte != 0));
+        if set.id == 7 {
+            // Direct3D 12, and its newer shaders. Without both, Windows does not use it.
+            let bits = u32::from_ne_bytes(data[4..8].try_into().unwrap());
+            let library = std::env::var_os("VKD3D_VULKAN_LIBRARY").is_some();
+            assert_eq!(bits & 0x41 == 0x41, library);
+        }
         setup
             .renderer
             .create_context(context, set.id, b"test")

@@ -1,0 +1,2734 @@
+diff --git a/include/directx-native/directx_native.h b/include/directx-native/directx_native.h
+new file mode 100644
+index 00000000..490fd455
+--- /dev/null
++++ b/include/directx-native/directx_native.h
+@@ -0,0 +1,19 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * directx-native: the contract between a native (non-Windows) D3D
++ * implementation and the embedder that loads and drives it.
++ */
++
++#ifndef DIRECTX_NATIVE_H
++#define DIRECTX_NATIVE_H
++
++#include "dxn_version.h"
++#include "dxn_shared.h"
++#include "dxn_event.h"
++#include "dxn_shm.h"
++#include "dxn_log.h"
++#include "dxn_embedder.h"
++
++#endif /* DIRECTX_NATIVE_H */
+diff --git a/include/directx-native/dxn_embedder.h b/include/directx-native/dxn_embedder.h
+new file mode 100644
+index 00000000..bea2f1fe
+--- /dev/null
++++ b/include/directx-native/dxn_embedder.h
+@@ -0,0 +1,215 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * The embedder API: the plain-C functions a native D3D backend exports
++ * beside D3D11CreateDevice / D3D12CreateDevice / CreateDXGIFactory*, which
++ * an embedder resolves with dlsym.
++ *
++ * Every symbol is <prefix><suffix>: this header defines the suffixes, and
++ * the prefix is the backend's own, agreed between it and its embedder.  A
++ * backend may export all of them from one library or split them across its
++ * D3D11 and D3D12 libraries, and need export only those it supports.
++ *
++ * Anything a backend hands out behind a pointer (an event HANDLE, a shared
++ * resource descriptor) belongs to the backend's own copy of this library:
++ * the embedder reaches it only through these exports, or through a kernel
++ * fd the backend gave it, never through its own copy of the code.
++ *
++ * Every library that exports any of these also exports
++ * <prefix>native_abi_version, returning the DXN_ABI_VERSION it was built
++ * with; an embedder refuses the library's embedder API unless that equals
++ * its own DXN_ABI_VERSION.  Define it with DXN_DEFINE_NATIVE_ABI_VERSION.
++ *
++ * All of these use the platform's plain C calling convention (SysV), NOT
++ * the MS ABI of the D3D entry points and COM methods.  HRESULTs are int32_t,
++ * COM pointers are void *, IIDs point at the 16-byte GUID.
++ */
++
++#ifndef DXN_EMBEDDER_H
++#define DXN_EMBEDDER_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "dxn_event.h"
++#include "dxn_version.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* -- Every backend ------------------------------------------------------ */
++
++#define DXN_SYM_NATIVE_ABI_VERSION "native_abi_version"
++typedef uint32_t (*PFN_dxn_native_abi_version)(void);
++
++/* Defines the exported <prefix>native_abi_version() (with its prototype, so
++ * -Wmissing-prototypes builds stay clean).  In C++, prefix it with
++ * extern "C". */
++#define DXN_DEFINE_NATIVE_ABI_VERSION(prefix)                               \
++    __attribute__((visibility("default"))) uint32_t                        \
++    prefix##native_abi_version(void);                                      \
++    __attribute__((visibility("default"))) uint32_t                        \
++    prefix##native_abi_version(void) { return DXN_ABI_VERSION; }
++
++/* Which program's workload this process hosts, so the backend's
++ * per-application profiles match that program and not the embedder.
++ * `path` is the program's Windows path or bare file name, UTF-8
++ * ("C:\\Games\\x.exe" or "x.exe"); NULL or "" restores the backend's own
++ * notion.  Backends pick a profile once per process, so call it before the
++ * first factory or device is created.  Returns 0, or a negative error.
++ * Optional. */
++#define DXN_SYM_SET_EXECUTABLE_PATH "set_executable_path"
++typedef int32_t (*PFN_dxn_set_executable_path)(const char *path);
++
++/* -- Events (macOS) ---------------------------------------------------- */
++/* The backend's event HANDLEs (dxn_event.h): the embedder creates them
++ * through the backend's exports, passes them wherever the backend's D3D APIs
++ * take an event HANDLE (SetEventOnCompletion, ...), and observes them only
++ * through dup_fd.  It never signals, waits on or otherwise touches one with
++ * its own copy of this library, and never mixes handles of two backends.
++ * On Linux an event HANDLE is an eventfd and there is nothing to export. */
++
++#define DXN_SYM_EVENT_CREATE "event_create"
++#define DXN_SYM_EVENT_CLOSE  "event_close"
++#define DXN_SYM_EVENT_DUP_FD "event_dup_fd"
++
++typedef void *(*PFN_dxn_event_create)(int manual_reset, int initial_state);
++typedef void (*PFN_dxn_event_close)(void *handle);
++typedef int (*PFN_dxn_event_dup_fd)(void *handle);
++
++/* -- Shared handles ----------------------------------------------------- */
++
++/* CloseHandle for an NT-style shared handle (the CreateSharedHandle family,
++ * dxn_shared.h): closes the descriptor's fd and frees it.  Returns 0, or a
++ * negative error for NULL, a legacy GetSharedHandle value, an
++ * already-closed handle or anything the backend did not vend (then nothing
++ * is touched).  Optional: a backend without it ties NT handles to the
++ * exporting resource. */
++#define DXN_SYM_SHARED_HANDLE_CLOSE "shared_handle_close"
++typedef int (*PFN_dxn_shared_handle_close)(void *handle);
++
++/* -- Imported placed-buffer heaps (D3D12) ------------------------------- */
++/* Import a window of a shared-memory object as an ID3D12Heap on `device` (an
++ * ID3D12Device *): buffers later placed on it via CreatePlacedResource alias
++ * those pages exactly (heap offset preserved), so a CPU writer of the object
++ * and the GPU see one allocation.  `fd` is borrowed.  On success *heap is an
++ * AddRef'd interface `iid` (normally IID_ID3D12Heap). */
++
++/* macOS: [offset, offset + size) of a shm fd; offset page-aligned, size
++ * nonzero and at most 4 GiB, the window inside the object.  heap_type /
++ * heap_flags are the app's D3D12_HEAP_TYPE / D3D12_HEAP_FLAGS (advisory). */
++#define DXN_SYM_OPEN_EXISTING_HEAP_FROM_FD "open_existing_heap_from_fd"
++typedef int32_t (*PFN_dxn_open_existing_heap_from_fd)(
++    void *device, int fd, uint64_t offset, uint64_t size, uint32_t heap_type,
++    uint32_t heap_flags, const void *iid, void **heap);
++
++/* Linux: a whole dma-buf of `size` bytes. */
++#define DXN_SYM_OPEN_EXISTING_HEAP_FROM_DMABUF "open_existing_heap_from_dmabuf"
++typedef int32_t (*PFN_dxn_open_existing_heap_from_dmabuf)(
++    void *device, int dmabuf_fd, uint64_t size, const void *iid, void **heap);
++
++/* -- Externally-backed D3D11 DYNAMIC buffers ---------------------------- */
++/* Make the embedder's memory fd (macOS: its shm object; Linux: a dma-buf of
++ * it) the storage of one rename allocation of a DYNAMIC ID3D11Buffer, so a
++ * Map writes the bytes the GPU reads with no copy.  backing_length must
++ * cover the buffer and be page aligned.  The fd is dup'ed; the caller keeps
++ * its own.  The allocation is tagged with `cookie` and queued for a later
++ * Map(WRITE_DISCARD) rename.  Returns an HRESULT. */
++#define DXN_SYM_D3D11_BUFFER_BIND_EXTERNAL_FD "d3d11_buffer_bind_external_fd"
++typedef int32_t (*PFN_dxn_d3d11_buffer_bind_external_fd)(
++    void *d3d11_buffer, int fd, uint64_t backing_length, uint32_t cookie);
++
++/* 0 and *out_cookie if mapped_ptr (from ID3D11DeviceContext::Map) is an
++ * external allocation of that buffer, -1 if it is ordinary device memory. */
++#define DXN_SYM_D3D11_BUFFER_EXTERNAL_COOKIE "d3d11_buffer_external_cookie"
++typedef int (*PFN_dxn_d3d11_buffer_external_cookie)(
++    void *d3d11_buffer, const void *mapped_ptr, uint32_t *out_cookie);
++
++/* -- A blit on a D3D11 context ------------------------------------------ */
++/* Copy src_rect of one subresource onto dst_rect of another: scaled when
++ * the rectangles differ in size, converted when the formats differ, and
++ * turned by `rotation`.  What a presenter needs of a back end, without the
++ * shaders and the pipeline state of its own that a draw would take: the
++ * D3D11 state bound on the context is as it was when the call returns.
++ *
++ * d3d11_context is the device's immediate ID3D11DeviceContext.  Both
++ * resources are 2D colour textures of its device; the destination is
++ * single-sampled, a multisampled source is resolved.  A NULL rectangle is
++ * the whole subresource.  filter is DXN_BLT_FILTER_POINT or _LINEAR.
++ *
++ * rotation is a DXGI_MODE_ROTATION, the orientation of the display the
++ * destination is shown on, and the picture is turned as that display's
++ * pictures are (DEVMODE.dmDisplayOrientation: measured counter-clockwise):
++ *   0 UNSPECIFIED, 1 IDENTITY  as it is;
++ *   2 ROTATE90   a quarter turn counter-clockwise: the source's top left
++ *                corner at the destination's bottom left, its top edge up
++ *                the destination's left edge;
++ *   3 ROTATE180  a half turn;
++ *   4 ROTATE270  a quarter turn clockwise: the source's top left corner at
++ *                the destination's top right.
++ * src_rect is in the source's own coordinates, before the turn; dst_rect is
++ * where the turned picture goes.
++ *
++ * Returns an HRESULT: E_INVALIDARG for what is outside this contract.
++ * Optional: when a backend does not export it, the embedder draws the blit
++ * itself. */
++typedef struct dxn_rect {
++    int32_t left, top, right, bottom;
++} dxn_rect;
++
++#define DXN_BLT_FILTER_POINT  0u
++#define DXN_BLT_FILTER_LINEAR 1u
++
++#define DXN_SYM_D3D11_CONTEXT_BLT "d3d11_context_blt"
++typedef int32_t (*PFN_dxn_d3d11_context_blt)(
++    void *d3d11_context, void *dst_resource, uint32_t dst_subresource,
++    const dxn_rect *dst_rect, void *src_resource, uint32_t src_subresource,
++    const dxn_rect *src_rect, uint32_t filter, uint32_t rotation);
++
++/* -- A CPU signal of a D3D11 fence --------------------------------------- */
++/* Raise d3d11_fence (an ID3D11Fence of the backend's) to `value` from the
++ * CPU, as ID3D12Fence::Signal does a D3D12 fence: GPU work which an
++ * ID3D11DeviceContext4::Wait holds for that value goes on, and
++ * GetCompletedValue / SetEventOnCompletion see it.  D3D11 itself has no
++ * such call, and a Signal queued on a context runs behind whatever that
++ * context holds.  Safe from any thread.
++ *
++ * A raise never lowers the fence.  The backend serializes the raises of a
++ * fence, so that two at once leave it at the higher value; a value at or
++ * below the fence's changes nothing.  A GPU signal of the fence which
++ * lands while a raise is under way is not covered where the fence's own
++ * value can go down (D3DMetal: the raise reads, then sets, and the set can
++ * undo such a signal): an embedder does not raise a fence a context also
++ * signals.
++ *
++ * The value is clamped to what the backend can represent: where it cannot
++ * move the fence that far (a Vulkan timeline semaphore moves by at most
++ * maxTimelineSemaphoreValueDifference), it raises the fence as far as it
++ * can and returns S_FALSE.
++ *
++ * A GPU signal of the fence which a context has queued (Signal) and which
++ * has not run is a raise to its value too.  Where the backend's API
++ * forbids a CPU signal at or past a pending GPU signal (Vulkan), a raise
++ * while one is pending may leave the fence alone and return S_FALSE; the
++ * GPU signal raises the fence when it runs.  Otherwise (Metal) the raise
++ * takes effect at once.  Either way a GPU signal which runs after a raise
++ * and names a value at or below the fence's leaves the fence where it is.
++ *
++ * Returns an HRESULT: S_OK when the fence is at or above `value` (raised,
++ * or there already); S_FALSE when it may still be below it (clamped, or
++ * behind a pending GPU signal), which an embedder must not count as a
++ * raise to `value` and may ask again later; E_INVALIDARG for NULL or for
++ * a fence the backend cannot raise so (one it has no signal for).
++ * Optional: an embedder without it must not hold D3D11 work behind a
++ * fence only it would release. */
++#define DXN_SYM_D3D11_FENCE_SIGNAL "d3d11_fence_signal"
++typedef int32_t (*PFN_dxn_d3d11_fence_signal)(void *d3d11_fence,
++                                              uint64_t value);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXN_EMBEDDER_H */
+diff --git a/include/directx-native/dxn_event.h b/include/directx-native/dxn_event.h
+new file mode 100644
+index 00000000..9236cbc5
+--- /dev/null
++++ b/include/directx-native/dxn_event.h
+@@ -0,0 +1,100 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Win32-style event objects for native D3D implementations.
++ *
++ * Off Windows there is no NT event a HANDLE could name, so each platform
++ * needs a convention for what an event HANDLE is:
++ *
++ *   Linux: the HANDLE is an eventfd(2), cast to a pointer; signaled ==
++ *     counter > 0.  It is a kernel object with no user-space state, so any
++ *     binary can create, signal, poll or close one with plain syscalls, and
++ *     this library provides no functions for it.
++ *   macOS: there is no kernel object with event semantics that can also be
++ *     passed across processes (macOS refuses to send a kqueue fd), so the
++ *     HANDLE is a pointer to user-space state, and the functions below
++ *     implement it.
++ *
++ * A macOS event HANDLE is a small tagged box referencing a refcounted
++ * core; every dxn_event_duplicate() of it is another box on the same core,
++ * so a signal through any handle is seen through all of them.  The core
++ * owns a kqueue whose single EVFILT_USER registration IS the signaled
++ * state (manual-reset without EV_CLEAR, auto-reset with it), plus a
++ * lazily-created pipe mirroring that state for dxn_event_dup_fd.  The box
++ * begins with a uint32_t magic word (dxn_event_is_event() tests it), which
++ * lets a backend that vends other kinds of handle (e.g. semaphores) tell
++ * them apart.  Cost: one fd, three once dup_fd has been called.
++ *
++ * Ownership: this library is linked statically, so every binary carries
++ * its own private copy of the code, and the layout of the box and core is
++ * not part of the contract.  A handle may only be operated on by the copy
++ * that created it.  A backend creates the events its D3D APIs accept and
++ * exports create / close / dup_fd for its embedder (dxn_embedder.h); the
++ * embedder treats the handle as opaque and observes it only through the fd.
++ */
++
++#ifndef DXN_EVENT_H
++#define DXN_EVENT_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DXN_WAIT_INFINITE UINT64_MAX
++
++typedef enum dxn_wait_status {
++    DXN_WAIT_SIGNALED = 0,
++    DXN_WAIT_TIMEOUT  = 1,
++    DXN_WAIT_FAILED   = -1, /* not an event handle, or the wait itself failed */
++} dxn_wait_status;
++
++#ifdef __APPLE__
++
++/* CreateEvent: manual_reset / initial_state are BOOLs (non-zero = true).
++ * NULL on failure (fd exhaustion: raise RLIMIT_NOFILE). */
++void *dxn_event_create(int manual_reset, int initial_state);
++
++/* SetEvent / ResetEvent.  No-ops (with a warning) on non-event handles. */
++void dxn_event_signal(void *handle);
++void dxn_event_clear(void *handle);
++
++/* CloseHandle.  The core lives until its last handle is closed; fds
++ * returned by dxn_event_dup_fd stay open, but read EOF from then on (see
++ * dxn_event_dup_fd). */
++void dxn_event_close(void *handle);
++
++/* DuplicateHandle: a second, independent HANDLE onto the same event.  Use it
++ * to pin an event for an asynchronous signal path (a GPU completion
++ * callback) that may run after the owner closed the original.  NULL on
++ * allocation failure or a non-event handle. */
++void *dxn_event_duplicate(void *handle);
++
++/* A NEW fd (caller owns; close(2) it) that polls readable (POLLIN) while the
++ * event is signaled, and is passable across processes.  -1 on failure or a
++ * non-event handle.  Auto-reset caveat: a dxn_event_wait that consumes the
++ * signal also clears the fd; a poller that only observes it does not
++ * consume it.  Once the event's last handle (duplicates included) is
++ * closed, the fd reads EOF: it polls readable (POLLIN | POLLHUP) for good,
++ * whatever the event's state was, and read(2) returns 0 once the bytes a
++ * signal left in it, if any, are read.  A poller cannot tell that from a
++ * signal by POLLIN alone, so whoever needs the fd to mean "signaled" keeps
++ * a handle open for as long as it is polled. */
++int dxn_event_dup_fd(void *handle);
++
++/* WaitForSingleObject with a nanosecond timeout (DXN_WAIT_INFINITE for no
++ * timeout).  Auto-reset events are consumed by the waiter that wins. */
++dxn_wait_status dxn_event_wait(void *handle, uint64_t timeout_ns);
++
++/* Nonzero when handle is a live event from this library. */
++int dxn_event_is_event(const void *handle);
++
++#endif /* __APPLE__ */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXN_EVENT_H */
+diff --git a/include/directx-native/dxn_log.h b/include/directx-native/dxn_log.h
+new file mode 100644
+index 00000000..936e060a
+--- /dev/null
++++ b/include/directx-native/dxn_log.h
+@@ -0,0 +1,36 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Diagnostics from the library are routed through one callback so each
++ * embedding backend can feed them to its own logger.  With no callback set
++ * the library is silent.
++ */
++
++#ifndef DXN_LOG_H
++#define DXN_LOG_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum dxn_log_level {
++    DXN_LOG_ERROR = 0,
++    DXN_LOG_WARN  = 1,
++    DXN_LOG_INFO  = 2,
++    DXN_LOG_DEBUG = 3,
++} dxn_log_level;
++
++/* `message` is a complete line without a trailing newline. */
++typedef void (*dxn_log_fn)(dxn_log_level level, const char *message,
++                           void *user);
++
++/* Install (or with NULL remove) the callback.  Set it once during start-up,
++ * before other threads call into the library. */
++void dxn_set_log_callback(dxn_log_fn fn, void *user);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXN_LOG_H */
+diff --git a/include/directx-native/dxn_shared.h b/include/directx-native/dxn_shared.h
+new file mode 100644
+index 00000000..aeacbbac
+--- /dev/null
++++ b/include/directx-native/dxn_shared.h
+@@ -0,0 +1,233 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Cross-process shared-resource descriptors.
++ *
++ * On a native (non-Windows) D3D implementation a shared-resource HANDLE --
++ * what IDXGIResource::GetSharedHandle, IDXGIResource1/ID3D11Fence::
++ * CreateSharedHandle and ID3D12Device::CreateSharedHandle return, and what
++ * ID3D11Device::OpenSharedResource / OpenSharedFence and ID3D12Device::
++ * OpenSharedHandle take -- is a pointer to one of the descriptors below.
++ *
++ * A descriptor is copy-by-value.  The ONLY live resource it references is
++ * its fd, which a consumer transports out-of-band (SCM_RIGHTS over a unix
++ * socket) and writes back into the receiver's copy of the descriptor before
++ * opening it: the fd is the token, the struct is the layout.  The pointer
++ * itself is process-local and means nothing in another process.
++ *
++ * What the fd is depends on the platform the exporter runs on:
++ *
++ *   macOS: an anonymous POSIX shm object (dxn_shm_create).  Textures are
++ *     linear, one plane.
++ *   Linux: a dma-buf for textures and buffers, a Vulkan opaque fd of a
++ *     timeline semaphore for fences.
++ *
++ * The layouts are the same on both platforms (fixed-width fields only, no
++ * D3D or Windows headers); fields a platform has no use for are zero.
++ *
++ * Ownership follows the two Windows regimes:
++ *
++ *   Legacy handles (IDXGIResource::GetSharedHandle): owned by the exporting
++ *   resource, valid while it is alive, never closed by the caller; repeated
++ *   calls return the same HANDLE.  dup() the fd to outlive the exporter.
++ *
++ *   NT-style handles (the CreateSharedHandle family): each call returns a
++ *   new descriptor owning its own duplicate of the fd, valid after the
++ *   resource is released.  The consumer closes it exactly once through the
++ *   backend's DXN_SYM_SHARED_HANDLE_CLOSE export (a backend without one
++ *   ties NT handles to the exporter like legacy ones).
++ *
++ *   Importers read the caller's descriptor synchronously during the open
++ *   call and dup() the fd; the caller keeps ownership of both.
++ *
++ * Every importer validates with dxn_shared_check() and fails the open with
++ * E_INVALIDARG on a mismatch instead of reading a layout it does not have.
++ */
++
++#ifndef DXN_SHARED_H
++#define DXN_SHARED_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "dxn_version.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Carried in every descriptor; equal to the DXN_ABI_VERSION it was
++ * introduced with and bumped together with it. */
++#define DXN_SHARED_VERSION 1u
++
++#define DXN_SHARED_TEXTURE_MAGIC 0x744E5844u /* 'DXNt' */
++#define DXN_SHARED_FENCE_MAGIC   0x664E5844u /* 'DXNf' */
++#define DXN_SHARED_BUFFER_MAGIC  0x624E5844u /* 'DXNb' */
++
++#define DXN_SHARED_MAX_PLANES 4u
++
++/* Vendor MiscFlags bit (D3D11 CreateTexture2D MiscFlags / D3D12 heap flags),
++ * combined with the API's SHARED flag: force a linear layout
++ * (DRM_FORMAT_MOD_LINEAR on Linux), so the export can be consumed by scanout
++ * paths without modifier plumbing.  Stripped from the resource's public
++ * description. */
++#define DXN_MISC_LINEAR_EXPORT 0x40000000u
++
++/* The common prefix of every descriptor.  Each descriptor below begins with
++ * exactly these members, so any HANDLE can be inspected through this view
++ * before its type is known. */
++typedef struct dxn_shared_header {
++    uint32_t magic;       /* DXN_SHARED_*_MAGIC */
++    uint32_t version;     /* DXN_SHARED_VERSION */
++    uint32_t struct_size; /* sizeof the full descriptor */
++    int32_t  fd;          /* process-local; send via SCM_RIGHTS, then patch */
++} dxn_shared_header;
++
++/* D3D-level description of a shared texture: D3D11_TEXTURE2D_DESC plus the
++ * texture layout, every field a 32-bit enum or UINT. */
++typedef struct dxn_texture_meta {
++    uint32_t width;
++    uint32_t height;
++    uint32_t mip_levels;
++    uint32_t array_size;
++    uint32_t dxgi_format;      /* DXGI_FORMAT */
++    uint32_t sample_count;     /* DXGI_SAMPLE_DESC */
++    uint32_t sample_quality;
++    uint32_t usage;            /* D3D11_USAGE */
++    uint32_t bind_flags;
++    uint32_t cpu_access_flags;
++    uint32_t misc_flags;
++    uint32_t texture_layout;   /* D3D11_TEXTURE_LAYOUT */
++} dxn_texture_meta;
++
++typedef struct dxn_shared_plane {
++    uint64_t offset;           /* byte offset of the plane within fd */
++    uint64_t pitch;            /* bytes per row, byte-exact for the consumer */
++} dxn_shared_plane;
++
++typedef struct dxn_shared_texture {
++    uint32_t magic;            /* DXN_SHARED_TEXTURE_MAGIC */
++    uint32_t version;          /* DXN_SHARED_VERSION */
++    uint32_t struct_size;      /* sizeof(dxn_shared_texture) */
++    int32_t  fd;
++    dxn_texture_meta meta;
++    uint64_t drm_modifier;     /* Linux; 0 (linear) on macOS */
++    uint32_t plane_count;      /* 1..DXN_SHARED_MAX_PLANES; 1 on macOS */
++    uint32_t reserved;         /* 0 */
++    dxn_shared_plane planes[DXN_SHARED_MAX_PLANES];
++    /* Linux: the exporter's whole memory allocation, which the planes lie
++     *   within (import validation).
++     * macOS: the logical surface bytes (pitch * rows), NOT page-padded,
++     *   starting planes[0].offset into fd.  planes[0].offset is 0 for a
++     *   committed surface, which owns its whole object, and nonzero for one
++     *   placed in a shared heap (a window into the heap's object), not
++     *   necessarily page-aligned.  A keyed-mutex state page, when the
++     *   texture has one, follows at planes[0].offset +
++     *   dxn_shm_page_align(size). */
++    uint64_t size;
++} dxn_shared_texture;
++
++typedef struct dxn_shared_fence {
++    uint32_t magic;            /* DXN_SHARED_FENCE_MAGIC */
++    uint32_t version;          /* DXN_SHARED_VERSION */
++    uint32_t struct_size;      /* sizeof(dxn_shared_fence) */
++    /* macOS: a shm companion buffer whose uint64 value slot is at offset 0.
++     * Linux: a Vulkan opaque fd of a timeline semaphore; importing binds the
++     *   consumer's semaphore to the same payload (same driver on both ends). */
++    int32_t  fd;
++    uint32_t flags;            /* D3D11_FENCE_FLAG / D3D12_FENCE_FLAGS */
++    uint32_t reserved;         /* 0 */
++    uint64_t initial_value;
++} dxn_shared_fence;
++
++/* D3D buffers created with the shared flag (D3D11_RESOURCE_MISC_SHARED,
++ * D3D12_HEAP_FLAG_SHARED). */
++typedef struct dxn_shared_buffer {
++    uint32_t magic;            /* DXN_SHARED_BUFFER_MAGIC */
++    uint32_t version;          /* DXN_SHARED_VERSION */
++    uint32_t struct_size;      /* sizeof(dxn_shared_buffer) */
++    int32_t  fd;
++    uint32_t bind_flags;
++    uint32_t misc_flags;
++    uint32_t cpu_access_flags;
++    uint32_t reserved;         /* 0 */
++    uint64_t size;             /* logical byte length */
++    /* Byte offset of the buffer within fd, page-aligned: 0 for a committed
++     * buffer, nonzero for one placed in a shared heap.  Map at this offset. */
++    uint64_t offset;
++} dxn_shared_buffer;
++
++/* Initialise the common prefix of a descriptor for export. */
++#define DXN_SHARED_INIT(desc, type_magic)                \
++    do {                                                 \
++        (desc)->magic = (type_magic);                    \
++        (desc)->version = DXN_SHARED_VERSION;            \
++        (desc)->struct_size = (uint32_t)sizeof(*(desc)); \
++    } while (0)
++
++/* Validate a HANDLE claimed to be a descriptor of the given magic and size:
++ * nonzero only when the prefix matches exactly.  The fd is not checked
++ * (an exporter-side descriptor may legitimately carry -1 before export). */
++static inline int
++dxn_shared_check(const void *handle, uint32_t magic, size_t size)
++{
++    const dxn_shared_header *h = (const dxn_shared_header *)handle;
++    return h && h->magic == magic && h->version == DXN_SHARED_VERSION &&
++           h->struct_size == (uint32_t)size;
++}
++
++/* The magic of a HANDLE that passes as some descriptor, else 0. */
++static inline uint32_t
++dxn_shared_type(const void *handle)
++{
++    const dxn_shared_header *h = (const dxn_shared_header *)handle;
++    if (!h || h->version != DXN_SHARED_VERSION)
++        return 0;
++    switch (h->magic) {
++    case DXN_SHARED_TEXTURE_MAGIC:
++        return h->struct_size == sizeof(dxn_shared_texture) ? h->magic : 0;
++    case DXN_SHARED_FENCE_MAGIC:
++        return h->struct_size == sizeof(dxn_shared_fence) ? h->magic : 0;
++    case DXN_SHARED_BUFFER_MAGIC:
++        return h->struct_size == sizeof(dxn_shared_buffer) ? h->magic : 0;
++    default:
++        return 0;
++    }
++}
++
++#ifdef __cplusplus
++#define DXN_STATIC_ASSERT(c, m) static_assert(c, m)
++#else
++#define DXN_STATIC_ASSERT(c, m) _Static_assert(c, m)
++#endif
++
++/* The layout is ABI: identical on every platform and both architectures. */
++DXN_STATIC_ASSERT(sizeof(dxn_shared_header) == 16, "dxn_shared_header");
++DXN_STATIC_ASSERT(sizeof(dxn_texture_meta) == 48, "dxn_texture_meta");
++DXN_STATIC_ASSERT(offsetof(dxn_shared_texture, meta) == 16 &&
++                  offsetof(dxn_shared_texture, drm_modifier) == 64 &&
++                  offsetof(dxn_shared_texture, plane_count) == 72 &&
++                  offsetof(dxn_shared_texture, planes) == 80 &&
++                  offsetof(dxn_shared_texture, size) == 144 &&
++                  sizeof(dxn_shared_texture) == 152, "dxn_shared_texture");
++DXN_STATIC_ASSERT(offsetof(dxn_shared_fence, flags) == 16 &&
++                  offsetof(dxn_shared_fence, initial_value) == 24 &&
++                  sizeof(dxn_shared_fence) == 32, "dxn_shared_fence");
++DXN_STATIC_ASSERT(offsetof(dxn_shared_buffer, bind_flags) == 16 &&
++                  offsetof(dxn_shared_buffer, size) == 32 &&
++                  offsetof(dxn_shared_buffer, offset) == 40 &&
++                  sizeof(dxn_shared_buffer) == 48, "dxn_shared_buffer");
++DXN_STATIC_ASSERT(offsetof(dxn_shared_texture, fd) ==
++                      offsetof(dxn_shared_header, fd) &&
++                  offsetof(dxn_shared_fence, fd) ==
++                      offsetof(dxn_shared_header, fd) &&
++                  offsetof(dxn_shared_buffer, fd) ==
++                      offsetof(dxn_shared_header, fd),
++                  "descriptor prefix");
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXN_SHARED_H */
+diff --git a/include/directx-native/dxn_shm.h b/include/directx-native/dxn_shm.h
+new file mode 100644
+index 00000000..ddcb5f17
+--- /dev/null
++++ b/include/directx-native/dxn_shm.h
+@@ -0,0 +1,62 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Anonymous shared memory: the backing of macOS shared resources (see
++ * dxn_shared.h) and of any other cross-process page a backend hands out.
++ *
++ *   macOS: a POSIX shm object created O_EXCL under a random name and
++ *     unlinked at once, so the fd is the only name.  Under App Sandbox
++ *     (APP_SANDBOX_GROUP_ID set) the name lives in the app group container
++ *     as macOS requires, within the PSHMNAMLEN budget.
++ *   Linux: a memfd sealed against shrinking (F_SEAL_SHRINK), which udmabuf
++ *     requires to turn it into a dma-buf.
++ *
++ * Every fd is close-on-exec.
++ */
++
++#ifndef DXN_SHM_H
++#define DXN_SHM_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The granularity of every shm size and mapping.  On macOS at least 16 KiB:
++ * Apple Silicon kernel/GPU pages are 16 KiB, and an x86_64 process under
++ * Rosetta sees getpagesize() == 4096 -- a mapping only 4 KiB-aligned there
++ * leaves its final real page partly described and the GPU without a
++ * mapping for the tail. */
++size_t dxn_shm_page_size(void);
++
++/* Round n up to dxn_shm_page_size(). */
++uint64_t dxn_shm_page_align(uint64_t n);
++
++/* A new anonymous shm object of `size` bytes (zero-filled).  Returns the fd,
++ * or -1 with errno set. */
++int dxn_shm_create(uint64_t size);
++
++typedef struct dxn_shm_mapping {
++    void  *ptr;    /* the byte at the requested offset */
++    void  *base;   /* start of the mapping (page floor of the offset) */
++    size_t length; /* mapped bytes from base, page-aligned */
++} dxn_shm_mapping;
++
++/* Map [offset, offset + size) of fd read-write, MAP_SHARED.  The mapping
++ * starts at the page floor of offset, so offset need not be page-aligned.
++ * The window is checked against the object's size first (fstat), so a short
++ * fd fails here instead of faulting (SIGBUS) on first touch.  Returns 0 and
++ * fills *out on success, -1 with errno set (EINVAL for a bad window). */
++int dxn_shm_map(int fd, uint64_t offset, uint64_t size, dxn_shm_mapping *out);
++
++/* Undo dxn_shm_map; a zeroed mapping is a no-op. */
++void dxn_shm_unmap(dxn_shm_mapping *mapping);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXN_SHM_H */
+diff --git a/include/directx-native/dxn_version.h b/include/directx-native/dxn_version.h
+new file mode 100644
+index 00000000..3e713915
+--- /dev/null
++++ b/include/directx-native/dxn_version.h
+@@ -0,0 +1,39 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * directx-native versioning.
++ *
++ * DXN_ABI_VERSION is the one number every party to the host <-> backend
++ * contract agrees on: the shared-resource descriptors (dxn_shared.h), the
++ * embedder symbols and their signatures (dxn_embedder.h), and the event
++ * HANDLE conventions (dxn_event.h).  It is bumped on ANY change to a struct
++ * layout, a field's meaning, an enum value, a symbol name or a function
++ * signature in those headers -- there is no compatibility window: every
++ * consumer is rebuilt against the same revision, and a backend that
++ * reports another version is refused at load (see
++ * DXN_SYM_NATIVE_ABI_VERSION).
++ *
++ * DXN_SHARED_VERSION, carried inside every descriptor, moves with it: a
++ * descriptor is only ever read by a peer built from the same revision.
++ */
++
++#ifndef DXN_VERSION_H
++#define DXN_VERSION_H
++
++#include <stdint.h>
++
++#define DXN_ABI_VERSION 1u
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* DXN_ABI_VERSION as compiled into this copy of the library. */
++uint32_t dxn_abi_version(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DXN_VERSION_H */
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+index 50c67611..26712896 100644
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -76,3 +76,4 @@ VKD3D_DECL_CONFIG("adreno_7xx_extra_compat", ADRENO_7XX_EXTRA_COMPAT)
+ VKD3D_DECL_CONFIG("descriptor_heap_robustness", DESCRIPTOR_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
++VKD3D_DECL_CONFIG("require_host_import", REQUIRE_HOST_IMPORT)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+index a5768a30..361c54dd 100644
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@ struct vkd3d_config_flags_bitfield
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 20;
++	uint32_t reserved0 : 19;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/include/private/vkd3d_native_sync_handle.h b/include/private/vkd3d_native_sync_handle.h
+index 1e5eb62c..45329441 100644
+--- a/include/private/vkd3d_native_sync_handle.h
++++ b/include/private/vkd3d_native_sync_handle.h
+@@ -28,6 +28,9 @@ enum vkd3d_native_sync_handle_type
+ 
+ #ifdef _WIN32
+ typedef struct { HANDLE handle; enum vkd3d_native_sync_handle_type type; } vkd3d_native_sync_handle;
++#elif defined(__APPLE__)
++#include <directx-native/dxn_event.h>
++typedef struct { HANDLE handle; enum vkd3d_native_sync_handle_type type; } vkd3d_native_sync_handle;
+ #else
+ #include <sys/eventfd.h>
+ #include <sys/poll.h>
+@@ -37,7 +40,7 @@ typedef struct { int fd; enum vkd3d_native_sync_handle_type type; } vkd3d_native
+ 
+ static inline bool vkd3d_native_sync_handle_eq(vkd3d_native_sync_handle a, vkd3d_native_sync_handle b)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     return a.handle == b.handle;
+ #else
+     return a.fd == b.fd;
+@@ -48,7 +51,7 @@ static inline vkd3d_native_sync_handle vkd3d_native_sync_handle_wrap(HANDLE os_h
+         enum vkd3d_native_sync_handle_type type)
+ {
+     vkd3d_native_sync_handle handle;
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     handle.handle = os_handle;
+     handle.type = os_handle ? type : VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE;
+ #else
+@@ -88,6 +91,11 @@ static inline int vkd3d_native_sync_handle_release(vkd3d_native_sync_handle hand
+     }
+     else
+         return -1;
++#elif defined(__APPLE__)
++    if (handle.type != VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT)
++        return -1;
++    dxn_event_signal(handle.handle);
++    return 0;
+ #else
+     if (handle.type != VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE)
+     {
+@@ -116,6 +124,8 @@ static inline bool vkd3d_native_sync_handle_acquire(vkd3d_native_sync_handle han
+     {
+ #ifdef _WIN32
+         return WaitForSingleObject(handle.handle, INFINITE) == WAIT_OBJECT_0;
++#elif defined(__APPLE__)
++        return dxn_event_wait(handle.handle, DXN_WAIT_INFINITE) == DXN_WAIT_SIGNALED;
+ #else
+         uint64_t dummy;
+         return (size_t) read(handle.fd, &dummy, sizeof(dummy)) == sizeof(dummy);
+@@ -132,6 +142,8 @@ static inline bool vkd3d_native_sync_handle_acquire_timeout(vkd3d_native_sync_ha
+     {
+ #ifdef _WIN32
+         return WaitForSingleObject(handle.handle, mills) == WAIT_OBJECT_0;
++#elif defined(__APPLE__)
++        return dxn_event_wait(handle.handle, mills * 1000000ull) == DXN_WAIT_SIGNALED;
+ #else
+         struct pollfd pfd;
+         uint64_t dummy;
+@@ -174,6 +186,12 @@ static inline HRESULT vkd3d_native_sync_handle_create(UINT initial,
+         if (!(handle->handle = CreateEventA(NULL, FALSE, FALSE, NULL)))
+             hr = HRESULT_FROM_WIN32(GetLastError());
+     }
++#elif defined(__APPLE__)
++    /* Only swapchains count, and there are none here. */
++    if (type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++        hr = E_NOTIMPL;
++    else if (!(handle->handle = dxn_event_create(0, initial)))
++        hr = E_OUTOFMEMORY;
+ #else
+     flags = EFD_CLOEXEC;
+     if (type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
+@@ -191,6 +209,8 @@ static inline void vkd3d_native_sync_handle_destroy(vkd3d_native_sync_handle han
+     {
+ #ifdef _WIN32
+         CloseHandle(handle.handle);
++#elif defined(__APPLE__)
++        dxn_event_close(handle.handle);
+ #else
+         close(handle.fd);
+ #endif
+diff --git a/include/private/vkd3d_threads.h b/include/private/vkd3d_threads.h
+index 98ea074b..7b65db80 100644
+--- a/include/private/vkd3d_threads.h
++++ b/include/private/vkd3d_threads.h
+@@ -304,7 +304,11 @@ static inline void pthread_once(pthread_once_t *once, void (*func)(void))
+ 
+ static inline void vkd3d_set_thread_name(const char *name)
+ {
++#ifdef __APPLE__
++    pthread_setname_np(name);
++#else
+     pthread_setname_np(pthread_self(), name);
++#endif
+ }
+ 
+ typedef struct rwlock
+@@ -353,7 +357,9 @@ static inline int condvar_reltime_init(condvar_reltime_t *cond)
+     int rc;
+ 
+     pthread_condattr_init(&attr);
++#ifndef __APPLE__
+     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++#endif
+     rc = pthread_cond_init(&cond->cond, &attr);
+     pthread_condattr_destroy(&attr);
+ 
+@@ -375,11 +381,17 @@ static inline int condvar_reltime_wait_timeout_seconds(condvar_reltime_t *cond,
+     struct timespec ts;
+     int rc;
+ 
++#ifdef __APPLE__
++    ts.tv_sec = seconds;
++    ts.tv_nsec = 0;
++    rc = pthread_cond_timedwait_relative_np(&cond->cond, lock, &ts);
++#else
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     ts.tv_sec += seconds;
+ 
+     /* This is absolute time. */
+     rc = pthread_cond_timedwait(&cond->cond, lock, &ts);
++#endif
+ 
+     if (rc == ETIMEDOUT)
+         return 1;
+@@ -404,6 +416,10 @@ static inline unsigned int vkd3d_get_current_thread_id(void)
+     return GetCurrentThreadId();
+ #elif defined(__linux__)
+     return syscall(__NR_gettid);
++#elif defined(__APPLE__)
++    uint64_t id = 0;
++    pthread_threadid_np(NULL, &id);
++    return id;
+ #else
+     return 0;
+ #endif
+diff --git a/include/vkd3d_sonames.h b/include/vkd3d_sonames.h
+index fd32ba41..c80c7d20 100644
+--- a/include/vkd3d_sonames.h
++++ b/include/vkd3d_sonames.h
+@@ -31,8 +31,9 @@
+ #define SONAME_LIBVULKAN "libvulkan.so.1"
+ #define SONAME_D3D12CORE "libvkd3d-proton-d3d12core.so"
+ #elif defined(__APPLE__)
+-#define SONAME_LIBVULKAN "libvulkan.1.dylib"
+-#define SONAME_D3D12CORE "vkd3d-proton-d3d12core.dylib"
++#include <stdlib.h>
++#define SONAME_LIBVULKAN (getenv("VKD3D_VULKAN_LIBRARY") ? getenv("VKD3D_VULKAN_LIBRARY") : "@rpath/vulkan.1.framework/vulkan.1")
++#define SONAME_D3D12CORE "@loader_path/libvkd3d-proton-d3d12core.dylib"
+ #else
+ #error "Unrecognized platform."
+ #endif
+diff --git a/include/vkd3d_windows.h b/include/vkd3d_windows.h
+index 09070685..ea8c5433 100644
+--- a/include/vkd3d_windows.h
++++ b/include/vkd3d_windows.h
+@@ -92,8 +92,13 @@ typedef void *HANDLE;
+ typedef const CHAR* LPCSTR;
+ typedef const WCHAR* LPCWSTR;
+ 
++#ifdef __APPLE__
++#define _fseeki64(a, b, c) fseeko(a, b, c)
++#define _ftelli64(a) ftello(a)
++#else
+ #define _fseeki64(a, b, c) fseeko64(a, b, c)
+ #define _ftelli64(a) ftello64(a)
++#endif
+ 
+ /* GUID */
+ # ifdef __WIDL__
+diff --git a/libs/d3d12/main.c b/libs/d3d12/main.c
+index 6bc24557..73ba9d9a 100644
+--- a/libs/d3d12/main.c
++++ b/libs/d3d12/main.c
+@@ -151,6 +151,22 @@ HRESULT WINAPI DLLEXPORT D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL
+     return IVKD3DCoreInterface_CreateDevice(core, adapter, minimum_feature_level, iid, device);
+ }
+ 
++#ifdef __APPLE__
++typedef HRESULT (*PFN_vkd3d_open_existing_heap_from_fd)(ID3D12Device *device, int fd, UINT64 offset, UINT64 size,
++        uint32_t heap_type, uint32_t heap_flags, REFIID iid, void **heap);
++
++DLLEXPORT HRESULT vkd3d_open_existing_heap_from_fd(ID3D12Device *device, int fd, UINT64 offset, UINT64 size,
++        uint32_t heap_type, uint32_t heap_flags, REFIID iid, void **heap)
++{
++    PFN_vkd3d_open_existing_heap_from_fd open;
++
++    if (!load_d3d12core() || !(open = (PFN_vkd3d_open_existing_heap_from_fd)vkd3d_dlsym(d3d12core_module,
++            "vkd3d_open_existing_heap_from_fd")))
++        return E_NOTIMPL;
++    return open(device, fd, offset, size, heap_type, heap_flags, iid, heap);
++}
++#endif
++
+ HRESULT WINAPI DLLEXPORT D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T data_size,
+         REFIID iid, void **deserializer)
+ {
+diff --git a/libs/vkd3d-common/dxn/dxn_event_kqueue.c b/libs/vkd3d-common/dxn/dxn_event_kqueue.c
+new file mode 100644
+index 00000000..ac572b8b
+--- /dev/null
++++ b/libs/vkd3d-common/dxn/dxn_event_kqueue.c
+@@ -0,0 +1,364 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Win32-style events, kqueue-backed (macOS).  See dxn_event.h for the model:
++ * the kqueue trigger is the signaled state, plus a lazily-created pipe
++ * mirror for the cross-process pollable fd.
++ *
++ *  - manual-reset registers EVFILT_USER without EV_CLEAR (the trigger stays
++ *    pending, every waiter/poller sees it until an explicit clear);
++ *    auto-reset registers with EV_CLEAR (retrieval consumes the trigger, and
++ *    the kernel wakes exactly one blocked waiter).  kqueue provides Win32
++ *    semantics directly; the kqueue is the serializer.
++ *  - clearing deletes and re-adds the registration -- the only way to
++ *    un-trigger EVFILT_USER.
++ *  - the exported fd is a pipe: signal writes a token, clear drains it.
++ *    pipe_mtx orders lazy creation against signal: a signal sets the kqueue
++ *    trigger BEFORE taking the lock and creation primes the pipe under the
++ *    lock AFTER peeking, so a first dup racing a signal never loses the edge
++ *    (whichever critical section runs second observes the other's effect).
++ *
++ * The core is shared by every duplicate of a handle, so a signal through
++ * any of them reaches both the kqueue and the one exported pipe.
++ */
++
++#include "directx-native/dxn_event.h"
++
++#include "dxn_private.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/event.h>
++#include <time.h>
++#include <unistd.h>
++
++#define EVT_MAGIC 0x654E5844u /* 'DXNe' */
++
++struct dxn_evt_core {
++    _Atomic uint32_t refs;
++    int manual_reset; /* immutable after creation */
++    int kq;           /* the signaled state; immutable after creation */
++    pthread_mutex_t pipe_mtx;
++    int pipe_r; /* read end handed out (dup'd) by dxn_event_dup_fd */
++    int pipe_w; /* write end poked alongside the kqueue trigger */
++};
++
++/* A HANDLE: the magic tag (first, see dxn_event.h) plus the shared core. */
++struct dxn_evt {
++    uint32_t magic;
++    struct dxn_evt_core *core;
++};
++
++static struct dxn_evt *
++as_event(void *h)
++{
++    struct dxn_evt *e = h;
++    if (!e || e->magic != EVT_MAGIC) {
++        if (h)
++            DXN_WARN("event: op on non-event handle %p", h);
++        return NULL;
++    }
++    return e;
++}
++
++static int
++event_register(int kq, int manual_reset)
++{
++    struct kevent ev;
++    uint16_t flags = EV_ADD | EV_ENABLE;
++    if (!manual_reset)
++        flags |= EV_CLEAR;
++    EV_SET(&ev, 1, EVFILT_USER, flags, 0, 0, NULL);
++    return kevent(kq, &ev, 1, NULL, 0, NULL) == 0;
++}
++
++/* Close-on-exec and non-blocking (macOS has no pipe2). */
++static void
++set_cloexec_nonblock(int fd)
++{
++    int fdflags = fcntl(fd, F_GETFD);
++    if (fdflags >= 0)
++        fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
++    int stflags = fcntl(fd, F_GETFL);
++    if (stflags >= 0)
++        fcntl(fd, F_SETFL, stflags | O_NONBLOCK);
++}
++
++/* Peek at the signaled state.  Manual-reset: a zero-timeout read is
++ * non-consuming (no EV_CLEAR).  Auto-reset: the read consumes the trigger,
++ * so re-arm it with NOTE_TRIGGER -- a waiter whose wakeup this stole is
++ * re-woken by the re-trigger, and the state stays signaled throughout. */
++static int
++event_peek_signaled(struct dxn_evt_core *c)
++{
++    struct kevent out;
++    struct timespec zero = {0, 0};
++    if (kevent(c->kq, NULL, 0, &out, 1, &zero) <= 0)
++        return 0;
++    if (!c->manual_reset) {
++        struct kevent ev;
++        EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++        kevent(c->kq, &ev, 1, NULL, 0, NULL);
++    }
++    return 1;
++}
++
++static void
++pipe_write_token(int w)
++{
++    if (w < 0)
++        return;
++    const uint8_t b = 1;
++    ssize_t n;
++    do {
++        n = write(w, &b, 1);
++    } while (n < 0 && errno == EINTR);
++    /* EAGAIN: a token is already pending -- the "signaled" edge is
++     * preserved, which is all a poller needs. */
++}
++
++static void
++pipe_drain(int r)
++{
++    if (r < 0)
++        return;
++    uint8_t buf[64];
++    ssize_t n;
++    do {
++        n = read(r, buf, sizeof(buf));
++    } while (n > 0 || (n < 0 && errno == EINTR));
++}
++
++static int
++event_ensure_pipe(struct dxn_evt_core *c)
++{
++    pthread_mutex_lock(&c->pipe_mtx);
++    if (c->pipe_r >= 0) {
++        pthread_mutex_unlock(&c->pipe_mtx);
++        return 1;
++    }
++    int fds[2];
++    if (pipe(fds) != 0) {
++        pthread_mutex_unlock(&c->pipe_mtx);
++        DXN_ERROR("event: pipe() failed for exported fd: %s",
++                  strerror(errno));
++        return 0;
++    }
++    set_cloexec_nonblock(fds[0]);
++    set_cloexec_nonblock(fds[1]);
++    c->pipe_r = fds[0];
++    c->pipe_w = fds[1];
++    /* Prime the pipe if the event is already signaled so a dup taken after
++     * the signal still reports readable. */
++    if (event_peek_signaled(c))
++        pipe_write_token(c->pipe_w);
++    pthread_mutex_unlock(&c->pipe_mtx);
++    return 1;
++}
++
++static void
++event_signal_core(struct dxn_evt_core *c)
++{
++    struct kevent ev;
++    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++    kevent(c->kq, &ev, 1, NULL, 0, NULL);
++    /* Trigger is set; take the lock only to poke the pipe. */
++    pthread_mutex_lock(&c->pipe_mtx);
++    pipe_write_token(c->pipe_w);
++    pthread_mutex_unlock(&c->pipe_mtx);
++}
++
++static void
++event_clear_core(struct dxn_evt_core *c)
++{
++    struct kevent ev;
++    EV_SET(&ev, 1, EVFILT_USER, EV_DELETE, 0, 0, NULL);
++    kevent(c->kq, &ev, 1, NULL, 0, NULL);
++    event_register(c->kq, c->manual_reset);
++    pthread_mutex_lock(&c->pipe_mtx);
++    pipe_drain(c->pipe_r);
++    pthread_mutex_unlock(&c->pipe_mtx);
++}
++
++static void
++core_unref(struct dxn_evt_core *c)
++{
++    if (atomic_fetch_sub_explicit(&c->refs, 1, memory_order_acq_rel) != 1)
++        return;
++    if (c->pipe_r >= 0)
++        close(c->pipe_r);
++    if (c->pipe_w >= 0)
++        close(c->pipe_w);
++    close(c->kq);
++    pthread_mutex_destroy(&c->pipe_mtx);
++    free(c);
++}
++
++static struct dxn_evt *
++box_alloc(struct dxn_evt_core *c)
++{
++    struct dxn_evt *e = malloc(sizeof(*e));
++    if (!e)
++        return NULL;
++    e->magic = EVT_MAGIC;
++    e->core = c;
++    return e;
++}
++
++void *
++dxn_event_create(int manual_reset, int initial_state)
++{
++    int kq = kqueue();
++    if (kq < 0) {
++        DXN_ERROR("event: kqueue() failed: %s (fd exhaustion? raise "
++                  "RLIMIT_NOFILE)", strerror(errno));
++        return NULL;
++    }
++    int fdflags = fcntl(kq, F_GETFD);
++    if (fdflags >= 0)
++        fcntl(kq, F_SETFD, fdflags | FD_CLOEXEC);
++    if (!event_register(kq, manual_reset)) {
++        close(kq);
++        return NULL;
++    }
++
++    struct dxn_evt_core *c = calloc(1, sizeof(*c));
++    if (!c) {
++        close(kq);
++        return NULL;
++    }
++    atomic_store_explicit(&c->refs, 1, memory_order_relaxed);
++    c->manual_reset = manual_reset != 0;
++    c->kq = kq;
++    pthread_mutex_init(&c->pipe_mtx, NULL);
++    c->pipe_r = -1;
++    c->pipe_w = -1;
++    if (initial_state)
++        event_signal_core(c);
++
++    struct dxn_evt *e = box_alloc(c);
++    if (!e)
++        core_unref(c);
++    return e;
++}
++
++void
++dxn_event_signal(void *handle)
++{
++    struct dxn_evt *e = as_event(handle);
++    if (e)
++        event_signal_core(e->core);
++}
++
++void
++dxn_event_clear(void *handle)
++{
++    struct dxn_evt *e = as_event(handle);
++    if (e)
++        event_clear_core(e->core);
++}
++
++void
++dxn_event_close(void *handle)
++{
++    struct dxn_evt *e = as_event(handle);
++    if (!e)
++        return;
++    e->magic = 0;
++    core_unref(e->core);
++    free(e);
++}
++
++void *
++dxn_event_duplicate(void *handle)
++{
++    struct dxn_evt *e = as_event(handle);
++    if (!e)
++        return NULL;
++    atomic_fetch_add_explicit(&e->core->refs, 1, memory_order_relaxed);
++    struct dxn_evt *d = box_alloc(e->core);
++    if (!d)
++        core_unref(e->core);
++    return d;
++}
++
++int
++dxn_event_dup_fd(void *handle)
++{
++    struct dxn_evt *e = as_event(handle);
++    if (!e)
++        return -1;
++    if (!event_ensure_pipe(e->core))
++        return -1;
++    pthread_mutex_lock(&e->core->pipe_mtx);
++    int fd = e->core->pipe_r >= 0
++                 ? fcntl(e->core->pipe_r, F_DUPFD_CLOEXEC, 0) : -1;
++    pthread_mutex_unlock(&e->core->pipe_mtx);
++    return fd;
++}
++
++dxn_wait_status
++dxn_event_wait(void *handle, uint64_t timeout_ns)
++{
++    struct dxn_evt *e = as_event(handle);
++    if (!e)
++        return DXN_WAIT_FAILED;
++
++    uint64_t deadline = 0;
++    if (timeout_ns != DXN_WAIT_INFINITE) {
++        const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        /* A timeout past the clock's range is no deadline at all. */
++        if (timeout_ns > UINT64_MAX - start)
++            timeout_ns = DXN_WAIT_INFINITE;
++        else
++            deadline = start + timeout_ns;
++    }
++
++    for (;;) {
++        struct timespec ts;
++        struct timespec *tsp = NULL;
++        if (timeout_ns != DXN_WAIT_INFINITE) {
++            uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++            uint64_t left = deadline > now ? deadline - now : 0;
++            ts.tv_sec = (time_t)(left / 1000000000ull);
++            ts.tv_nsec = (long)(left % 1000000000ull);
++            tsp = &ts;
++        }
++        struct kevent out;
++        int n = kevent(e->core->kq, NULL, 0, &out, 1, tsp);
++        if (n > 0) {
++            /* Auto-reset: this waiter consumed the single trigger, so the
++             * pollable pipe must clear too.  Manual-reset stays signaled.
++             * The drain can also eat the token of a second signal that
++             * landed after our kevent consumed the trigger; if the event is
++             * signaled again already, put a token back so the exported fd
++             * stays in sync with the kqueue state. */
++            if (!e->core->manual_reset) {
++                pthread_mutex_lock(&e->core->pipe_mtx);
++                pipe_drain(e->core->pipe_r);
++                if (event_peek_signaled(e->core))
++                    pipe_write_token(e->core->pipe_w);
++                pthread_mutex_unlock(&e->core->pipe_mtx);
++            }
++            return DXN_WAIT_SIGNALED;
++        }
++        if (n == 0)
++            return DXN_WAIT_TIMEOUT;
++        if (errno != EINTR) {
++            DXN_WARN("event: kevent wait failed: %s", strerror(errno));
++            return DXN_WAIT_FAILED;
++        }
++    }
++}
++
++int
++dxn_event_is_event(const void *handle)
++{
++    const struct dxn_evt *e = handle;
++    return e && e->magic == EVT_MAGIC;
++}
+diff --git a/libs/vkd3d-common/dxn/dxn_log.c b/libs/vkd3d-common/dxn/dxn_log.c
+new file mode 100644
+index 00000000..9353de1d
+--- /dev/null
++++ b/libs/vkd3d-common/dxn/dxn_log.c
+@@ -0,0 +1,33 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include "dxn_private.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++
++static dxn_log_fn log_fn;
++static void *log_user;
++
++void
++dxn_set_log_callback(dxn_log_fn fn, void *user)
++{
++    log_user = user;
++    log_fn = fn;
++}
++
++void
++dxn_logf(dxn_log_level level, const char *fmt, ...)
++{
++    dxn_log_fn fn = log_fn;
++    if (!fn)
++        return;
++    char buf[512];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, ap);
++    va_end(ap);
++    fn(level, buf, log_user);
++}
+diff --git a/libs/vkd3d-common/dxn/dxn_private.h b/libs/vkd3d-common/dxn/dxn_private.h
+new file mode 100644
+index 00000000..20edf256
+--- /dev/null
++++ b/libs/vkd3d-common/dxn/dxn_private.h
+@@ -0,0 +1,22 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef DXN_PRIVATE_H
++#define DXN_PRIVATE_H
++
++#include "directx-native/dxn_log.h"
++
++#if defined(__GNUC__) || defined(__clang__)
++#define DXN_PRINTF(f, a) __attribute__((format(printf, f, a)))
++#else
++#define DXN_PRINTF(f, a)
++#endif
++
++void dxn_logf(dxn_log_level level, const char *fmt, ...) DXN_PRINTF(2, 3);
++
++#define DXN_ERROR(...) dxn_logf(DXN_LOG_ERROR, __VA_ARGS__)
++#define DXN_WARN(...)  dxn_logf(DXN_LOG_WARN, __VA_ARGS__)
++
++#endif /* DXN_PRIVATE_H */
+diff --git a/libs/vkd3d-common/dxn/dxn_shm.c b/libs/vkd3d-common/dxn/dxn_shm.c
+new file mode 100644
+index 00000000..554695be
+--- /dev/null
++++ b/libs/vkd3d-common/dxn/dxn_shm.c
+@@ -0,0 +1,65 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Platform-neutral half of dxn_shm.h: alignment and mapping.
++ */
++
++#include "directx-native/dxn_shm.h"
++
++#include <errno.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++
++uint64_t
++dxn_shm_page_align(uint64_t n)
++{
++    const uint64_t page = (uint64_t)dxn_shm_page_size();
++    /* Within a page of the top: the largest page multiple, which no object
++     * or mapping can have, rather than a wrap to a small size. */
++    if (n > UINT64_MAX - (page - 1))
++        return UINT64_MAX & ~(page - 1);
++    return (n + page - 1) & ~(page - 1);
++}
++
++int
++dxn_shm_map(int fd, uint64_t offset, uint64_t size, dxn_shm_mapping *out)
++{
++    memset(out, 0, sizeof(*out));
++    if (fd < 0 || size == 0 || offset + size < offset) {
++        errno = EINVAL;
++        return -1;
++    }
++    struct stat st;
++    if (fstat(fd, &st) != 0)
++        return -1;
++    if (st.st_size < 0 || offset + size > (uint64_t)st.st_size) {
++        errno = EINVAL;
++        return -1;
++    }
++
++    const uint64_t page = (uint64_t)dxn_shm_page_size();
++    const uint64_t floor = offset & ~(page - 1);
++    const uint64_t length = dxn_shm_page_align(offset - floor + size);
++    if (length > (uint64_t)SIZE_MAX) {
++        errno = EINVAL;
++        return -1;
++    }
++    void *base = mmap(NULL, (size_t)length, PROT_READ | PROT_WRITE, MAP_SHARED,
++                      fd, (off_t)floor);
++    if (base == MAP_FAILED)
++        return -1;
++    out->base = base;
++    out->length = (size_t)length;
++    out->ptr = (uint8_t *)base + (offset - floor);
++    return 0;
++}
++
++void
++dxn_shm_unmap(dxn_shm_mapping *mapping)
++{
++    if (mapping->base)
++        munmap(mapping->base, mapping->length);
++    memset(mapping, 0, sizeof(*mapping));
++}
+diff --git a/libs/vkd3d-common/dxn/dxn_shm_darwin.c b/libs/vkd3d-common/dxn/dxn_shm_darwin.c
+new file mode 100644
+index 00000000..b5a3da00
+--- /dev/null
++++ b/libs/vkd3d-common/dxn/dxn_shm_darwin.c
+@@ -0,0 +1,100 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Anonymous POSIX shm objects (macOS).
++ */
++
++#include "directx-native/dxn_shm.h"
++
++#include "dxn_private.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++/* PSHMNAMLEN (the shm name limit) lives in <sys/posix_shm.h>, which only
++ * the macOS SDK ships; the iOS-family SDKs share the same kernel limit. */
++#if __has_include(<sys/posix_shm.h>)
++#include <sys/posix_shm.h>
++#endif
++#ifndef PSHMNAMLEN
++#define PSHMNAMLEN 31
++#endif
++
++/* Apple Silicon pages are 16 KiB; see dxn_shm.h for Rosetta. */
++#define MIN_PAGE_SIZE 16384u
++
++/* An app group prefix must leave room for "/", a slot digit and one nonce
++ * digit within PSHMNAMLEN. */
++#define APP_SANDBOX_GROUP_ID_MAX (PSHMNAMLEN - 3)
++
++size_t
++dxn_shm_page_size(void)
++{
++    size_t pg = (size_t)getpagesize();
++    return pg < MIN_PAGE_SIZE ? MIN_PAGE_SIZE : pg;
++}
++
++int
++dxn_shm_create(uint64_t size)
++{
++    if (size > (uint64_t)INT64_MAX) {
++        errno = EINVAL;
++        return -1;
++    }
++
++    /* Under App Sandbox a shm name must live in the app group container,
++     * i.e. be prefixed with the group identifier instead of '/'; anything
++     * else is denied.  The PSHMNAMLEN budget then leaves no room for a tag
++     * or the pid, so the name is just a slot digit plus as much of the
++     * nonce as fits. */
++    const char *group = getenv("APP_SANDBOX_GROUP_ID");
++    if (group && !group[0])
++        group = NULL;
++    if (group && strlen(group) > APP_SANDBOX_GROUP_ID_MAX) {
++        DXN_ERROR("shm: APP_SANDBOX_GROUP_ID is %zu chars, at most %d fit",
++                  strlen(group), (int)APP_SANDBOX_GROUP_ID_MAX);
++        errno = EINVAL;
++        return -1;
++    }
++
++    const size_t nonce_room = group ? PSHMNAMLEN - strlen(group) - 2 : 8;
++    const unsigned nonce_digits = (unsigned)(nonce_room < 8 ? nonce_room : 8);
++    const unsigned nonce = arc4random() >> (32 - 4 * nonce_digits);
++    int fd = -1;
++    /* A sandboxed slot must stay a single hex digit to fit the name. */
++    const unsigned slots = group ? 16 : 32;
++    for (unsigned i = 0; i < slots; i++) {
++        char name[PSHMNAMLEN + 1];
++        if (group)
++            snprintf(name, sizeof(name), "%s/%x%0*x", group, i,
++                     (int)nonce_digits, nonce);
++        else
++            snprintf(name, sizeof(name), "/dxn-%d-%x-%x", (int)getpid(),
++                     nonce, i);
++        fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
++        if (fd >= 0) {
++            shm_unlink(name); /* anonymous from here on */
++            break;
++        }
++        if (errno != EEXIST)
++            return -1;
++    }
++    if (fd < 0)
++        return -1;
++
++    int fdflags = fcntl(fd, F_GETFD);
++    if (fdflags < 0 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0 ||
++        ftruncate(fd, (off_t)size) != 0) {
++        const int saved_errno = errno;
++        close(fd);
++        errno = saved_errno;
++        return -1;
++    }
++    return fd;
++}
+diff --git a/libs/vkd3d-common/file_utils.c b/libs/vkd3d-common/file_utils.c
+index 2eb31fdc..c03d07f2 100644
+--- a/libs/vkd3d-common/file_utils.c
++++ b/libs/vkd3d-common/file_utils.c
+@@ -64,9 +64,13 @@ bool vkd3d_file_rename_no_replace(const char *from_path, const char *to_path)
+     if (!MoveFileA(from_path, to_path))
+         code = GetLastError();
+     return code == ERROR_SUCCESS;
++#else
++#ifdef __APPLE__
++    return renamex_np(from_path, to_path, RENAME_EXCL) == 0;
+ #else
+     return renameat2(AT_FDCWD, from_path, AT_FDCWD, to_path, RENAME_NOREPLACE) == 0;
+ #endif
++#endif
+ }
+ 
+ bool vkd3d_file_delete(const char *path)
+diff --git a/libs/vkd3d-common/meson.build b/libs/vkd3d-common/meson.build
+index c3c22abf..310812c5 100644
+--- a/libs/vkd3d-common/meson.build
++++ b/libs/vkd3d-common/meson.build
+@@ -8,6 +8,10 @@ vkd3d_common_src = [
+   'platform.c',
+ ]
+ 
++if vkd3d_platform == 'darwin'
++  vkd3d_common_src += ['dxn/dxn_event_kqueue.c', 'dxn/dxn_log.c', 'dxn/dxn_shm.c', 'dxn/dxn_shm_darwin.c']
++endif
++
+ vkd3d_common_lib = static_library('vkd3d_common', vkd3d_common_src, vkd3d_header_files,
+   include_directories : vkd3d_private_includes,
+   dependencies        : vkd3d_extra_libs)
+diff --git a/libs/vkd3d-common/platform.c b/libs/vkd3d-common/platform.c
+index e93cbf74..525c1b7d 100644
+--- a/libs/vkd3d-common/platform.c
++++ b/libs/vkd3d-common/platform.c
+@@ -39,7 +39,7 @@ static bool vkd3d_parse_linux_release(const char *release, uint32_t *major, uint
+         return false;
+ }
+ 
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+ 
+ # include <dlfcn.h>
+ # include <errno.h>
+@@ -69,8 +69,8 @@ bool vkd3d_get_program_name(char program_name[VKD3D_PATH_MAX])
+ {
+     char *name, *p, *real_path = NULL;
+ 
+-#ifdef __ANDROID__
+-    name = getprogname();
++#if defined(__ANDROID__) || defined(__APPLE__)
++    name = (char *)getprogname();
+ #else
+     if ((name = strrchr(program_invocation_name, '/')))
+     {
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+index 4ede97dd..38f0618b 100644
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -1563,10 +1563,7 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
+     }
+ 
+     if (dxil_spv_parsed_blob_get_entry_point_demangled_name(blob, 0, &quirk_entry) != DXIL_SPV_SUCCESS)
+-    {
+-        ret = VKD3D_ERROR_INVALID_SHADER;
+-        goto end;
+-    }
++        quirk_entry = NULL;
+ 
+     quirks = vkd3d_shader_compile_arguments_select_quirks(compiler_args, hash, quirk_entry);
+     if (quirks & VKD3D_SHADER_QUIRK_FORCE_COMPUTE_BARRIER)
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c97af6a0..07651408 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -9010,7 +9010,7 @@ static void d3d12_command_list_check_index_buffer_strip_cut_value(struct d3d12_c
+ 
+ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_command_list *list,
+         VkDeviceAddress indirect_args, uint32_t stride, uint32_t max_commands,
+-        VkDeviceAddress count_arg,
++        VkDeviceAddress count_arg, uint32_t command_size, bool count_is_new,
+         struct vkd3d_scratch_allocation *scratch)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+@@ -9024,7 +9024,7 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
+ 
+     if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+             VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE,
+-            sizeof(VkDispatchIndirectCommand) * max_commands, sizeof(uint32_t), ~0u, scratch))
++            command_size * max_commands, sizeof(uint32_t), ~0u, scratch))
+         return false;
+ 
+     d3d12_command_list_end_current_render_pass(list, false);
+@@ -9033,6 +9033,23 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
+     d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
+     vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+ 
++    memset(&dep_info, 0, sizeof(dep_info));
++    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dep_info.memoryBarrierCount = 1;
++    dep_info.pMemoryBarriers = &vk_barrier;
++
++    if (count_is_new)
++    {
++        /* The count comes from the predicate, right before this. */
++        memset(&vk_barrier, 0, sizeof(vk_barrier));
++        vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++        vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++        vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
++        vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++        vk_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
++        VK_CALL(vkCmdPipelineBarrier2(vk_patch_cmd_buffer, &dep_info));
++    }
++
+     if (vk_patch_cmd_buffer == list->cmd.vk_command_buffer)
+     {
+         d3d12_command_list_invalidate_current_pipeline(list, true);
+@@ -9048,6 +9065,7 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
+     args.output_va = scratch->va;
+     args.stride_words = stride / sizeof(uint32_t);
+     args.max_commands = max_commands;
++    args.command_words = command_size / sizeof(uint32_t);
+ 
+     VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+             pipeline_info.vk_pipeline));
+@@ -18839,6 +18857,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+     const D3D12_INDIRECT_ARGUMENT_DESC *last_arg_desc;
+     struct vkd3d_scratch_allocation scratch;
+     uint32_t unrolled_stride;
++    bool copy_draws = false;
+     unsigned int i;
+ 
+     TRACE("iface %p, command_signature %p, max_command_count %u, arg_buffer %p, "
+@@ -18849,14 +18868,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+     if (!max_command_count)
+         return;
+ 
++    last_arg_desc = &signature_desc->pArgumentDescs[signature_desc->NumArgumentDescs - 1];
++
+     if ((count_buffer || list->predication.fallback_enabled) && !list->device->device_info.vulkan_1_2_features.drawIndirectCount)
+     {
+-        FIXME("Count buffers not supported by Vulkan implementation.\n");
+-        return;
++        if (last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
++        {
++            FIXME("Count buffers not supported by Vulkan implementation.\n");
++            return;
++        }
++        copy_draws = last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
++                last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+     }
+ 
+-    last_arg_desc = &signature_desc->pArgumentDescs[signature_desc->NumArgumentDescs - 1];
+-
+     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH * max_command_count;
+ 
+     unrolled_stride = signature_desc->ByteStride;
+@@ -18937,7 +18961,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+             if (!d3d12_command_list_emit_multi_dispatch_indirect_count(list,
+                     arg_impl->res.va + arg_buffer_offset,
+                     unrolled_stride, max_command_count,
+-                    count_impl->res.va + count_buffer_offset, &scratch))
++                    count_impl->res.va + count_buffer_offset,
++                    sizeof(VkDispatchIndirectCommand), false, &scratch))
+                 return;
+ 
+             unrolled_stride = sizeof(VkDispatchIndirectCommand);
+@@ -18956,6 +18981,18 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+         scratch.va = arg_impl->res.va + arg_buffer_offset;
+     }
+ 
++    if (copy_draws)
++    {
++        VkDeviceAddress count_va = scratch.va;
++
++        unrolled_stride = last_arg_desc->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ?
++                sizeof(VkDrawIndirectCommand) : sizeof(VkDrawIndexedIndirectCommand);
++        if (!d3d12_command_list_emit_multi_dispatch_indirect_count(list,
++                arg_impl->res.va + arg_buffer_offset, signature_desc->ByteStride, max_command_count,
++                count_va, unrolled_stride, list->predication.fallback_enabled, &scratch))
++            return;
++    }
++
+     switch (last_arg_desc->Type)
+     {
+         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+@@ -18965,7 +19002,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+                 break;
+             }
+ 
+-            if (count_buffer || list->predication.fallback_enabled)
++            if (copy_draws)
++            {
++                VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset,
++                        max_command_count, unrolled_stride));
++            }
++            else if (count_buffer || list->predication.fallback_enabled)
+             {
+                 VK_CALL(vkCmdDrawIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                         arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+@@ -18990,7 +19032,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+ 
+             d3d12_command_list_check_index_buffer_strip_cut_value(list);
+ 
+-            if (count_buffer || list->predication.fallback_enabled)
++            if (copy_draws)
++            {
++                VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset,
++                        max_command_count, unrolled_stride));
++            }
++            else if (count_buffer || list->predication.fallback_enabled)
+             {
+                 VK_CALL(vkCmdDrawIndexedIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                         arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 53da50df..85e6fa5c 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -59,6 +59,9 @@ struct vkd3d_optional_extension_info
+ 
+ static const struct vkd3d_optional_extension_info optional_instance_extensions[] =
+ {
++#ifdef __APPLE__
++    VK_EXTENSION(KHR_PORTABILITY_ENUMERATION, KHR_portability_enumeration),
++#endif
+     /* EXT extensions */
+     VK_EXTENSION_COND(EXT_DEBUG_UTILS, EXT_debug_utils, VKD3D_CONFIG_FLAG_INIT_STATIC(.DEBUG_UTILS = 1, .FAULT = 1)),
+ };
+@@ -66,6 +69,9 @@ static const struct vkd3d_optional_extension_info optional_instance_extensions[]
+ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+ {
+     /* KHR extensions */
++#ifdef __APPLE__
++    {"VK_KHR_portability_subset", offsetof(struct vkd3d_vulkan_info, KHR_portability_subset)},
++#endif
+     VK_EXTENSION(KHR_PUSH_DESCRIPTOR, KHR_push_descriptor),
+     VK_EXTENSION(KHR_PIPELINE_LIBRARY, KHR_pipeline_library),
+     VK_EXTENSION_DISABLE_COND(KHR_RAY_TRACING_PIPELINE, KHR_ray_tracing_pipeline, VKD3D_CONFIG_FLAG_STATIC(NO_DXR)),
+@@ -765,6 +771,11 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
+         vkd3d_free(layers);
+     }
+ 
++#ifdef __APPLE__
++    if (instance->vk_info.KHR_portability_enumeration)
++        instance_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
++#endif
++
+     vr = vk_global_procs->vkCreateInstance(&instance_info, NULL, &vk_instance);
+     if (vr < 0)
+     {
+@@ -2593,10 +2604,7 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
+     }
+ 
+     if (!physical_device_info->xfb_properties.transformFeedbackQueries)
+-    {
+-        ERR("Lacking support for transform feedback.\n");
+-        return E_INVALIDARG;
+-    }
++        WARN("Lacking support for transform feedback queries.\n");
+ 
+     single_storage_texel =
+             physical_device_info->vulkan_1_3_properties.storageTexelBufferOffsetSingleTexelAlignment ||
+@@ -2607,7 +2615,7 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
+             physical_device_info->vulkan_1_3_properties.uniformTexelBufferOffsetSingleTexelAlignment ||
+             physical_device_info->vulkan_1_3_properties.uniformTexelBufferOffsetAlignmentBytes == 1;
+ 
+-    if (!single_storage_texel || !single_uniform_texel)
++    if ((!single_storage_texel || !single_uniform_texel) && physical_device_info->descriptor_buffer_features.descriptorBuffer)
+     {
+         ERR("Lacking support for single texel alignment.\n");
+         return E_INVALIDARG;
+@@ -6945,6 +6953,21 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
+ 
+     FIXME("Creating shared handle for type of object %p unsupported.\n", object);
+     return E_NOTIMPL;
++#elif defined(__APPLE__)
++    ID3D12Resource *resource_iface;
++    HRESULT hr;
++
++    TRACE("iface %p, object %p, attributes %p, access %#x, name %p, handle %p\n",
++            iface, object, attributes, (int)access, name, handle);
++
++    if (FAILED(ID3D12DeviceChild_QueryInterface(object, &IID_ID3D12Resource, (void **)&resource_iface)))
++    {
++        FIXME("Only textures can be shared, not object %p.\n", object);
++        return E_NOTIMPL;
++    }
++    hr = vkd3d_resource_get_shared_handle(impl_from_ID3D12Resource(resource_iface), handle);
++    ID3D12Resource_Release(resource_iface);
++    return hr;
+ #else
+     FIXME("CreateSharedHandle can only be implemented in native Win32.\n");
+     return E_NOTIMPL;
+@@ -7111,6 +7134,18 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+ 
+     FIXME("Opening shared handle type %s unsupported\n", debugstr_guid(riid));
+     return E_NOTIMPL;
++#elif defined(__APPLE__)
++    struct d3d12_device *device = impl_from_ID3D12Device(iface);
++    struct d3d12_resource *resource;
++    HRESULT hr;
++
++    TRACE("iface %p, handle %p, riid %s, object %p\n",
++            iface, handle, debugstr_guid(riid), object);
++
++    *object = NULL;
++    if (FAILED(hr = vkd3d_resource_open_shared_handle(device, handle, &resource)))
++        return hr;
++    return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
+ #else
+     FIXME("OpenSharedhandle can only be implemented in native Win32.\n");
+     return E_NOTIMPL;
+@@ -9943,6 +9978,9 @@ static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
+             }
+         }
+ 
++        if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MOLTENVK)
++            denorm_behavior = true;
++
+         if (denorm_behavior)
+         {
+             device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_2;
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+index 341e3e5f..fe3c83a7 100644
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -87,6 +87,9 @@ static void d3d12_heap_destroy(struct d3d12_heap *heap)
+ #endif
+ 
+     vkd3d_free_memory(heap->device, &heap->device->memory_allocator, &heap->allocation);
++#ifdef __APPLE__
++    dxn_shm_unmap(&heap->shared_mapping);
++#endif
+     vkd3d_private_store_destroy(&heap->private_store);
+     vkd3d_free(heap);
+ }
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 4184f92a..1374fa26 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1228,6 +1228,9 @@ static HRESULT vkd3d_import_host_memory(struct d3d12_device *device, void *host_
+     {
+         if (FAILED(hr))
+             WARN("Failed to import host memory, hr %#x.\n", (int)hr);
++        /* Another process reads or writes this memory: a copy would be of no use. */
++        if (VKD3D_CONFIG_FLAG_IS_SET(REQUIRE_HOST_IMPORT))
++            return FAILED(hr) ? hr : E_NOTIMPL;
+         /* If we failed, fall back to a host-visible allocation. Generally
+          * the app will access the memory thorugh the main host pointer,
+          * so it's fine. */
+@@ -1378,7 +1381,8 @@ static bool d3d12_device_aligns_bda_64k(struct d3d12_device *device)
+     /* Only seems to affect Turnip for now at least.
+      * TODO: We really should just have an extension for this.
+      */
+-    return device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_TURNIP;
++    return device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_TURNIP &&
++            device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MOLTENVK;
+ }
+ 
+ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allocation, struct d3d12_device *device,
+diff --git a/libs/vkd3d/meson.build b/libs/vkd3d/meson.build
+index 2ed3fc31..ecb545de 100644
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -128,6 +128,10 @@ if app_db == ''
+   app_db = 'vkd3d_proton_app_db.txt'
+ endif
+ 
++if vkd3d_platform == 'darwin'
++  vkd3d_src += ['shared_macos.c']
++endif
++
+ vkd3d_lib = static_library('vkd3d-proton', vkd3d_src, glsl_generator.process(vkd3d_shaders),
+   workaround_generator.process(workaround_db),
+   db_generator.process(app_db), vkd3d_build, vkd3d_version,
+diff --git a/libs/vkd3d/queue_timeline.c b/libs/vkd3d/queue_timeline.c
+index 90aebf30..b260fbf3 100644
+--- a/libs/vkd3d/queue_timeline.c
++++ b/libs/vkd3d/queue_timeline.c
+@@ -150,7 +150,7 @@ vkd3d_queue_timeline_trace_register_event_signal(struct vkd3d_queue_timeline_tra
+     state->type = VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_EVENT;
+     state->start_ts = vkd3d_get_current_time_ns();
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     snprintf(state->desc, sizeof(state->desc), "event: %p, fence: %p, value %"PRIu64,
+             handle.handle, (void*)fence, value);
+ #else
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index b95ca815..a9393b86 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -20,6 +20,9 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include <float.h>
++#ifdef __APPLE__
++#include <fcntl.h>
++#endif
+ #include <math.h>
+ 
+ #include "vkd3d_private.h"
+@@ -647,6 +650,10 @@ struct vkd3d_image_create_info
+     struct vkd3d_format_compatibility_list format_compat_list;
+     VkImageCompressionControlEXT image_compression_control;
+     VkExternalMemoryImageCreateInfo external_info;
++#ifdef __APPLE__
++    VkImageDrmFormatModifierExplicitCreateInfoEXT shared_layout_info;
++    VkSubresourceLayout shared_layout;
++#endif
+     VkImageFormatListCreateInfo format_list;
+     VkImageAlignmentControlCreateInfoMESA image_alignment_control;
+     VkImageCreateInfo image_info;
+@@ -759,9 +766,28 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+ 
+     if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED))
+     {
++#ifdef __APPLE__
++        if (vkd3d_resource_desc_can_share(desc, format))
++        {
++            resource->flags |= VKD3D_RESOURCE_SHARED_LINEAR;
++            external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++            external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++            vk_prepend_struct(image_info, external_info);
++        }
++        if (resource->shared.magic)
++        {
++            /* MoltenVK takes the length of the rows from this for linear images. */
++            create_info->shared_layout.rowPitch = resource->shared.planes[0].pitch;
++            create_info->shared_layout_info.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
++            create_info->shared_layout_info.drmFormatModifierPlaneCount = 1;
++            create_info->shared_layout_info.pPlaneLayouts = &create_info->shared_layout;
++            vk_prepend_struct(image_info, &create_info->shared_layout_info);
++        }
++#else
+         external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+         external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+         vk_prepend_struct(image_info, external_info);
++#endif
+     }
+ 
+     disable_compression = false;
+@@ -919,6 +945,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+     image_info->mipLevels = min(desc->MipLevels, max_miplevel_count(desc));
+     image_info->samples = vk_samples_from_dxgi_sample_desc(&desc->SampleDesc);
+     image_info->tiling = format->vk_image_tiling;
++    if (resource && (resource->flags & VKD3D_RESOURCE_SHARED_LINEAR))
++        image_info->tiling = VK_IMAGE_TILING_LINEAR;
+     image_info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+ 
+     if (resource && (resource->flags & VKD3D_RESOURCE_COMMITTED) &&
+@@ -3967,6 +3995,9 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
+ 
+     if ((resource->flags & VKD3D_RESOURCE_ALLOCATION) && resource->mem.device_allocation.vk_memory)
+         vkd3d_free_memory(device, &device->memory_allocator, &resource->mem);
++#ifdef __APPLE__
++    vkd3d_resource_unshare(resource);
++#endif
+ 
+     if (resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)
+     {
+@@ -4295,12 +4326,25 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+     struct d3d12_resource *object;
+     HRESULT hr;
+ 
++#ifdef __APPLE__
++    /* The flag of directx-native for shared textures that have to be linear. Here all of them are. */
++    heap_flags &= ~DXN_MISC_LINEAR_EXPORT;
++#endif
++
+     if (FAILED(hr = d3d12_resource_create(device, VKD3D_RESOURCE_COMMITTED | VKD3D_RESOURCE_ALLOCATION,
+             desc, heap_properties, heap_flags, initial_state, optimized_clear_value,
+             num_castable_formats, castable_formats,
+             &object)))
+         return hr;
+ 
++#ifdef __APPLE__
++    if (shared_handle)
++    {
++        object->shared = *(const dxn_shared_texture *)shared_handle;
++        object->shared.fd = fcntl(object->shared.fd, F_DUPFD_CLOEXEC, 0);
++    }
++#endif
++
+     if (d3d12_resource_is_texture(object))
+     {
+         VkMemoryDedicatedRequirements dedicated_requirements;
+@@ -4393,6 +4437,15 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+                 export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                 allocate_info.pNext = &export_info;
+             }
++#elif defined(__APPLE__)
++            if (object->flags & VKD3D_RESOURCE_SHARED_LINEAR)
++            {
++                if (FAILED(hr = vkd3d_resource_share_memory(object, device, &allocate_info)))
++                    goto fail;
++                dedicated_requirements.prefersDedicatedAllocation = VK_FALSE;
++            }
++            else
++                WARN("Only plain 2D textures can be shared.\n");
+ #else
+             FIXME("D3D12_HEAP_FLAG_SHARED can only be implemented in native Win32.\n");
+ #endif
+@@ -4408,7 +4461,7 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+             allocate_info.pNext = &dedicated_info;
+             allocate_info.flags = VKD3D_ALLOCATION_FLAG_DEDICATED;
+         }
+-        else
++        else if (!allocate_info.host_ptr)
+         {
+             if (d3d12_device_allow_committed_texture_suballocation(device))
+             {
+@@ -4441,6 +4494,10 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+         bind_info.image = object->res.vk_image;
+         bind_info.memory = allocation->device_allocation.vk_memory;
+         bind_info.memoryOffset = allocation->offset;
++#ifdef __APPLE__
++        if (object->shared_mapping.base)
++            bind_info.memoryOffset += (char *)object->shared_mapping.ptr - (char *)object->shared_mapping.base;
++#endif
+ 
+         if ((vr = VK_CALL(vkBindImageMemory2(device->vk_device, 1, &bind_info))))
+         {
+diff --git a/libs/vkd3d/shaders/cs_execute_indirect_multi_dispatch.comp b/libs/vkd3d/shaders/cs_execute_indirect_multi_dispatch.comp
+index 43f3b6db..8c98c34c 100644
+--- a/libs/vkd3d/shaders/cs_execute_indirect_multi_dispatch.comp
++++ b/libs/vkd3d/shaders/cs_execute_indirect_multi_dispatch.comp
+@@ -25,6 +25,7 @@ layout(push_constant) uniform Registers
+ 	IndirectOutput out_dispatch;
+ 	uint stride_words;
+ 	uint max_commands;
++	uint command_words;
+ };
+ 
+ void main()
+@@ -36,21 +37,8 @@ void main()
+ 	uint indirect_count = count.value;
+ 
+ 	uint offset = cmd_index * stride_words;
+-	uvec3 wgs;
+-	if (cmd_index < indirect_count)
+-	{
+-		wgs = uvec3(indirect.values[offset + 0],
+-				indirect.values[offset + 1],
+-				indirect.values[offset + 2]);
+-	}
+-	else
+-	{
+-		wgs = uvec3(0);
+-	}
+-
+-	out_dispatch.values[3 * cmd_index + 0] = wgs.x;
+-	out_dispatch.values[3 * cmd_index + 1] = wgs.y;
+-	out_dispatch.values[3 * cmd_index + 2] = wgs.z;
++	for (uint i = 0; i < command_words; i++)
++		out_dispatch.values[command_words * cmd_index + i] = cmd_index < indirect_count ? indirect.values[offset + i] : 0;
+ }
+ 
+ 
+diff --git a/libs/vkd3d/shared_macos.c b/libs/vkd3d/shared_macos.c
+new file mode 100644
+index 00000000..ec61b2eb
+--- /dev/null
++++ b/libs/vkd3d/shared_macos.c
+@@ -0,0 +1,193 @@
++/*
++ * Textures and heaps in memory shared with another process, for macOS.
++ *
++ * Copyright 2026 The Perpendiculars authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * A shared texture is a linear image on a POSIX shared memory object. The
++ * object is mapped here and the mapping is imported as host memory. The
++ * handle is the description of directx-native, dxn_shared.h.
++ */
++#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
++
++#include <unistd.h>
++
++#include "vkd3d_private.h"
++
++bool vkd3d_resource_desc_can_share(const D3D12_RESOURCE_DESC1 *desc, const struct vkd3d_format *format)
++{
++    return desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->MipLevels == 1 &&
++            desc->DepthOrArraySize == 1 && desc->SampleDesc.Count == 1 &&
++            format->vk_aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT &&
++            format->block_width == 1 && format->block_height == 1;
++}
++
++/* Gives the image its shared memory: the one of the handle, or a new one. */
++HRESULT vkd3d_resource_share_memory(struct d3d12_resource *resource, struct d3d12_device *device,
++        struct vkd3d_allocate_memory_info *info)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    const VkImageSubresource subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
++    dxn_shared_texture *shared = &resource->shared;
++    const D3D12_RESOURCE_DESC1 *desc = &resource->desc;
++    VkDeviceSize size = info->memory_requirements.size;
++    VkSubresourceLayout layout;
++    bool opened = !!shared->magic;
++
++    VK_CALL(vkGetImageSubresourceLayout(device->vk_device, resource->res.vk_image, &subresource, &layout));
++
++    if (opened)
++    {
++        if (layout.rowPitch != shared->planes[0].pitch)
++        {
++            ERR("Rows are %"PRIu64" bytes, not %"PRIu64".\n", (uint64_t)layout.rowPitch, shared->planes[0].pitch);
++            return E_INVALIDARG;
++        }
++        /* The last row need not be complete in the other process's count. */
++        size = shared->size;
++    }
++    else
++    {
++        DXN_SHARED_INIT(shared, DXN_SHARED_TEXTURE_MAGIC);
++        shared->fd = dxn_shm_create(dxn_shm_page_align(size));
++        shared->meta.width = desc->Width;
++        shared->meta.height = desc->Height;
++        shared->meta.mip_levels = 1;
++        shared->meta.array_size = 1;
++        shared->meta.dxgi_format = desc->Format;
++        shared->meta.sample_count = 1;
++        shared->meta.usage = D3D11_USAGE_DEFAULT;
++        shared->meta.bind_flags = 0;
++        if (!(desc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++            shared->meta.bind_flags |= D3D11_BIND_SHADER_RESOURCE;
++        if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
++            shared->meta.bind_flags |= D3D11_BIND_RENDER_TARGET;
++        if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++            shared->meta.bind_flags |= D3D11_BIND_UNORDERED_ACCESS;
++        shared->meta.misc_flags = D3D11_RESOURCE_MISC_SHARED;
++        shared->plane_count = 1;
++        shared->planes[0].pitch = layout.rowPitch;
++        shared->size = layout.rowPitch * desc->Height;
++    }
++
++    if (shared->fd < 0 || dxn_shm_map(shared->fd, shared->planes[0].offset, size, &resource->shared_mapping) < 0)
++    {
++        ERR("No shared memory of %"PRIu64" bytes, errno %d.\n", (uint64_t)size, errno);
++        return E_OUTOFMEMORY;
++    }
++
++    info->host_ptr = resource->shared_mapping.base;
++    info->memory_requirements.size = resource->shared_mapping.length;
++    /* Memory both processors see. */
++    info->heap_properties.Type = D3D12_HEAP_TYPE_CUSTOM;
++    info->heap_properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
++    info->heap_properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
++    info->flags = VKD3D_ALLOCATION_FLAG_DEDICATED;
++    return S_OK;
++}
++
++void vkd3d_resource_unshare(struct d3d12_resource *resource)
++{
++    dxn_shm_unmap(&resource->shared_mapping);
++    if (resource->shared.magic && resource->shared.fd >= 0)
++        close(resource->shared.fd);
++}
++
++/* The handle is valid as long as the texture is. */
++HRESULT vkd3d_resource_get_shared_handle(struct d3d12_resource *resource, HANDLE *handle)
++{
++    *handle = NULL;
++    if (!(resource->heap_flags & D3D12_HEAP_FLAG_SHARED))
++        return DXGI_ERROR_INVALID_CALL;
++    if (!resource->shared_mapping.base)
++    {
++        FIXME("Only plain 2D textures of their own can be shared.\n");
++        return E_NOTIMPL;
++    }
++    *handle = &resource->shared;
++    return S_OK;
++}
++
++HRESULT vkd3d_resource_open_shared_handle(struct d3d12_device *device, HANDLE handle, struct d3d12_resource **resource)
++{
++    const dxn_shared_texture *shared = handle;
++    D3D12_HEAP_PROPERTIES heap_properties;
++    D3D12_RESOURCE_DESC1 desc;
++
++    if (!shared || !dxn_shared_check(shared, DXN_SHARED_TEXTURE_MAGIC, sizeof(*shared)) || shared->fd < 0 ||
++            shared->plane_count != 1 || shared->drm_modifier || shared->meta.mip_levels > 1 ||
++            shared->meta.array_size > 1 || shared->meta.sample_count > 1 ||
++            shared->size / max(shared->meta.height, 1u) < shared->planes[0].pitch)
++    {
++        WARN("Not a shared texture this can open.\n");
++        return E_INVALIDARG;
++    }
++
++    memset(&heap_properties, 0, sizeof(heap_properties));
++    heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = shared->meta.width;
++    desc.Height = shared->meta.height;
++    desc.DepthOrArraySize = 1;
++    desc.MipLevels = 1;
++    desc.Format = shared->meta.dxgi_format;
++    desc.SampleDesc.Count = 1;
++    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++    if (shared->meta.bind_flags & D3D11_BIND_RENDER_TARGET)
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    if (shared->meta.bind_flags & D3D11_BIND_UNORDERED_ACCESS)
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++
++    return d3d12_resource_create_committed(device, &desc, &heap_properties, D3D12_HEAP_FLAG_SHARED,
++            D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, resource);
++}
++
++/* A heap for buffers on a part of a shared memory object, which begins at a page. */
++__attribute__((visibility("default"))) HRESULT vkd3d_open_existing_heap_from_fd(ID3D12Device *iface, int fd,
++        UINT64 offset, UINT64 size, uint32_t heap_type, uint32_t heap_flags, REFIID iid, void **heap)
++{
++    struct d3d12_device *device = unsafe_impl_from_ID3D12Device((d3d12_device_iface *)iface);
++    dxn_shm_mapping mapping;
++    struct d3d12_heap *object;
++    D3D12_HEAP_DESC desc;
++    HRESULT hr;
++
++    TRACE("device %p, fd %d, offset %"PRIu64", size %"PRIu64", type %u, flags %#x, iid %s, heap %p.\n",
++            iface, fd, offset, size, heap_type, heap_flags, debugstr_guid(iid), heap);
++
++    *heap = NULL;
++    if (!device || dxn_shm_map(fd, offset, size, &mapping) < 0)
++        return E_INVALIDARG;
++    if (mapping.ptr != mapping.base)
++    {
++        dxn_shm_unmap(&mapping);
++        return E_INVALIDARG;
++    }
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
++    desc.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
++    desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
++    desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
++    desc.SizeInBytes = mapping.length;
++
++    if (FAILED(hr = d3d12_heap_create(device, &desc, mapping.base, &object)))
++    {
++        dxn_shm_unmap(&mapping);
++        return hr;
++    }
++    object->shared_mapping = mapping;
++    return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap);
++}
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 14e8f01c..b9384c96 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -733,6 +733,8 @@ static HANDLE STDMETHODCALLTYPE dxgi_vk_swap_chain_GetFrameLatencyEvent(IDXGIVkS
+         ERR("Failed to duplicate waitable handle.\n");
+         return NULL;
+     }
++#elif defined(__APPLE__)
++    duplicated_handle = dxn_event_duplicate(swapchain->frame_latency_event.handle);
+ #else
+     /* Ensure that we don't return fd 0 which would confuse the caller. */
+     fd = dup(swapchain->frame_latency_event.fd);
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 058cad17..ca8fb409 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -42,6 +42,10 @@
+ #include "vkd3d_string.h"
+ #include "vkd3d_file_utils.h"
+ #include "vkd3d_native_sync_handle.h"
++#ifdef __APPLE__
++#include <directx-native/dxn_shared.h>
++#include <directx-native/dxn_shm.h>
++#endif
+ #include "config_flags.h"
+ #include "copy_utils.h"
+ #include <assert.h>
+@@ -124,6 +128,8 @@ struct vkd3d_vulkan_info
+ {
+     /* EXT instance extensions */
+     bool EXT_debug_utils;
++    bool KHR_portability_enumeration;
++    bool KHR_portability_subset;
+ 
+     /* KHR device extensions */
+     bool KHR_push_descriptor;
+@@ -1062,6 +1068,10 @@ struct d3d12_heap
+     struct d3d12_device *device;
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
++#ifdef __APPLE__
++    /* Memory of another process this heap is made of. */
++    dxn_shm_mapping shared_mapping;
++#endif
+ };
+ 
+ HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
+@@ -1099,7 +1109,9 @@ enum vkd3d_resource_flag
+     VKD3D_RESOURCE_ZERO_INITIALIZED       = (1u << 8),
+     VKD3D_RESOURCE_RETAINED_GPU_REFERENCE = (1u << 9),
+     VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE  = (1u << 10),
+-    VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11)
++    VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11),
++    /* A texture in shared memory, row by row. */
++    VKD3D_RESOURCE_SHARED_LINEAR          = (1u << 12)
+ };
+ 
+ #define VKD3D_INVALID_TILE_INDEX (~0u)
+@@ -1221,8 +1233,23 @@ struct d3d12_resource
+ 
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
++#ifdef __APPLE__
++    /* What CreateSharedHandle returns. For an opened handle, first the description of it. */
++    dxn_shared_texture shared;
++    dxn_shm_mapping shared_mapping;
++#endif
+ };
+ 
++#ifdef __APPLE__
++struct vkd3d_allocate_memory_info;
++bool vkd3d_resource_desc_can_share(const D3D12_RESOURCE_DESC1 *desc, const struct vkd3d_format *format);
++HRESULT vkd3d_resource_share_memory(struct d3d12_resource *resource, struct d3d12_device *device,
++        struct vkd3d_allocate_memory_info *info);
++HRESULT vkd3d_resource_get_shared_handle(struct d3d12_resource *resource, HANDLE *handle);
++HRESULT vkd3d_resource_open_shared_handle(struct d3d12_device *device, HANDLE handle, struct d3d12_resource **resource);
++void vkd3d_resource_unshare(struct d3d12_resource *resource);
++#endif
++
+ static inline bool d3d12_resource_is_buffer(const struct d3d12_resource *resource)
+ {
+     return resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+@@ -5074,6 +5101,7 @@ struct vkd3d_multi_dispatch_indirect_args
+     VkDeviceAddress output_va;
+     uint32_t stride_words;
+     uint32_t max_commands;
++    uint32_t command_words;
+ };
+ 
+ struct vkd3d_multi_dispatch_indirect_ops
+diff --git a/meson.build b/meson.build
+index 89c5d23d..825dc938 100644
+--- a/meson.build
++++ b/meson.build
+@@ -98,7 +98,7 @@ glsl_generator = generator(glsl_compiler,
+ 
+ threads_dep = dependency('threads')
+ 
+-if vkd3d_platform == 'linux' or vkd3d_platform == 'android'
++if vkd3d_platform == 'linux' or vkd3d_platform == 'android' or vkd3d_platform == 'darwin'
+   lib_dl           = vkd3d_compiler.find_library('dl')
+   vkd3d_extra_libs = [ lib_dl, threads_dep ]
+ elif vkd3d_platform == 'windows'
+diff --git a/tests/d3d12_crosstest.h b/tests/d3d12_crosstest.h
+index 40ea52fe..5fe441d9 100644
+--- a/tests/d3d12_crosstest.h
++++ b/tests/d3d12_crosstest.h
+@@ -53,8 +53,12 @@
+ #include <dlfcn.h>
+ #include <unistd.h>
+ #include <sys/poll.h>
++#ifdef __APPLE__
++#include <directx-native/dxn_event.h>
++#else
+ #include <sys/eventfd.h>
+ #endif
++#endif
+ 
+ #include "d3d12_test_utils.h"
+ 
+@@ -105,6 +109,36 @@ static inline void destroy_event(HANDLE event)
+ {
+     CloseHandle(event);
+ }
++#elif defined(__APPLE__)
++#define INFINITE INT_MAX
++#define WAIT_OBJECT_0 0
++#define WAIT_TIMEOUT 1
++
++static inline HANDLE create_event(void)
++{
++    return dxn_event_create(0, 0);
++}
++
++static inline HANDLE create_event_semaphore_semantics(void)
++{
++    return create_event();
++}
++
++static inline unsigned int wait_event(HANDLE event, unsigned int milliseconds)
++{
++    return dxn_event_wait(event, milliseconds == INFINITE ? DXN_WAIT_INFINITE : milliseconds * 1000000ull) ==
++            DXN_WAIT_SIGNALED ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
++}
++
++static inline void signal_event(HANDLE event)
++{
++    dxn_event_signal(event);
++}
++
++static inline void destroy_event(HANDLE event)
++{
++    dxn_event_close(event);
++}
+ #else
+ #define INFINITE INT_MAX
+ #define WAIT_OBJECT_0 0
+diff --git a/tests/d3d12_shared_macos.c b/tests/d3d12_shared_macos.c
+new file mode 100644
+index 00000000..d19dcf45
+--- /dev/null
++++ b/tests/d3d12_shared_macos.c
+@@ -0,0 +1,201 @@
++/*
++ * Tests of textures and heaps in shared memory, for macOS.
++ *
++ * Copyright 2026 The Perpendiculars authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ */
++#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
++#include "d3d12_crosstest.h"
++#include <directx-native/dxn_shared.h>
++#include <directx-native/dxn_shm.h>
++#include <unistd.h>
++
++HRESULT vkd3d_open_existing_heap_from_fd(ID3D12Device *device, int fd, UINT64 offset, UINT64 size,
++        uint32_t heap_type, uint32_t heap_flags, REFIID iid, void **heap);
++
++void test_shared_texture_memory(void)
++{
++    static const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
++            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS };
++    static const uint32_t expected[] = { 0xffff0000, 0xff0000ff, 0xc00003ff, 0x00003c00, 0xff0000ff };
++    static const float red[] = { 1.0f, 0.0f, 0.0f, 1.0f };
++    ID3D12Resource *shared, *opened, *plain;
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
++    D3D12_HEAP_PROPERTIES heap_properties;
++    D3D12_RENDER_TARGET_VIEW_DESC view;
++    struct test_context_desc desc;
++    struct resource_readback rb;
++    struct test_context context;
++    dxn_shm_mapping mapping;
++    dxn_shared_texture copy;
++    D3D12_RESOURCE_DESC info;
++    unsigned int i, x, y;
++    HANDLE handle;
++    HRESULT hr;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.no_render_target = true;
++    desc.no_root_signature = true;
++    if (!init_test_context(&context, &desc))
++        return;
++    memset(&heap_properties, 0, sizeof(heap_properties));
++    heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++
++    for (i = 0; i < ARRAY_SIZE(formats); i++)
++    {
++        const unsigned int bytes = formats[i] == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
++        ID3D12DescriptorHeap *heap = create_cpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
++        vkd3d_test_set_context("Format %u", formats[i]);
++        memset(&info, 0, sizeof(info));
++        info.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        info.Width = 333;
++        info.Height = 77;
++        info.DepthOrArraySize = 1;
++        info.MipLevels = 1;
++        info.Format = formats[i];
++        info.SampleDesc.Count = 1;
++        info.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++        hr = ID3D12Device_CreateCommittedResource(context.device, &heap_properties, D3D12_HEAP_FLAG_ALLOW_DISPLAY |
++                D3D12_HEAP_FLAG_SHARED | (D3D12_HEAP_FLAGS)DXN_MISC_LINEAR_EXPORT, &info,
++                D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&shared);
++        ok(hr == S_OK, "Failed to create a shared texture, hr %#x.\n", (int)hr);
++        if (FAILED(hr))
++            continue;
++        hr = ID3D12Device_CreateSharedHandle(context.device, (ID3D12DeviceChild *)shared, NULL, 0x10000000, NULL, &handle);
++        ok(hr == S_OK, "Failed to share, hr %#x.\n", (int)hr);
++        copy = *(dxn_shared_texture *)handle;
++        ok(copy.meta.width == 333 && copy.meta.height == 77 && copy.size == copy.planes[0].pitch * 77 &&
++                copy.planes[0].pitch >= 333 * bytes, "Unexpected description.\n");
++        ok(dxn_shm_map(copy.fd, copy.planes[0].offset, copy.size, &mapping) == 0, "Cannot map.\n");
++
++        rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
++        memset(&view, 0, sizeof(view));
++        view.Format = formats[i] == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : formats[i];
++        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
++        ID3D12Device_CreateRenderTargetView(context.device, shared, &view, rtv);
++        ID3D12GraphicsCommandList_ClearRenderTargetView(context.list, rtv, red, 0, NULL);
++        transition_resource_state(context.list, shared, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
++        hr = ID3D12GraphicsCommandList_Close(context.list);
++        ok(hr == S_OK, "Failed to close, hr %#x.\n", (int)hr);
++        exec_command_list(context.queue, context.list);
++        wait_queue_idle(context.device, context.queue);
++        reset_command_list(context.list, context.allocator);
++        for (y = 0; y < 77; y++)
++            for (x = 0; x < 333; x++)
++                if (*(uint32_t *)((char *)mapping.ptr + y * copy.planes[0].pitch + x * bytes) != expected[i])
++                    goto out;
++out:
++        ok(y == 77, "Got %#x at %u, %u.\n", y < 77 ? *(uint32_t *)((char *)mapping.ptr + y * copy.planes[0].pitch + x * bytes) : 0, x, y);
++
++        /* What the other process writes, the opened texture has. */
++        hr = ID3D12Device_OpenSharedHandle(context.device, &copy, &IID_ID3D12Resource, (void **)&opened);
++        ok(hr == S_OK, "Failed to open, hr %#x.\n", (int)hr);
++        if (SUCCEEDED(hr))
++        {
++            *(uint32_t *)((char *)mapping.ptr + 76 * copy.planes[0].pitch + 332 * bytes) = 0x12345678;
++            plain = create_default_texture2d(context.device, 333, 77, 1, 1, formats[i], D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
++            ID3D12GraphicsCommandList_CopyResource(context.list, plain, opened);
++            transition_resource_state(context.list, plain, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            get_texture_readback_with_command_list(plain, 0, &rb, context.queue, context.list);
++            ok(*(uint32_t *)((char *)rb.data + 76 * rb.row_pitch + 332 * bytes) == 0x12345678, "Not the same memory.\n");
++            ok(*(uint32_t *)((char *)rb.data + 76 * rb.row_pitch + 331 * bytes) == expected[i], "Not the same memory.\n");
++            release_resource_readback(&rb);
++            reset_command_list(context.list, context.allocator);
++            ID3D12Resource_Release(plain);
++            ID3D12Resource_Release(opened);
++        }
++        dxn_shm_unmap(&mapping);
++        ID3D12Resource_Release(shared);
++        ID3D12DescriptorHeap_Release(heap);
++    }
++    vkd3d_test_set_context(NULL);
++    destroy_test_context(&context);
++}
++
++void test_shared_heap_memory(void)
++{
++    const UINT64 page = dxn_shm_page_size();
++    static const UINT64 sizes[] = { 1, 3, 4, 64 };
++    ID3D12Resource *buffer, *other;
++    struct test_context_desc desc;
++    struct resource_readback rb;
++    struct test_context context;
++    D3D12_RESOURCE_DESC info;
++    dxn_shm_mapping mapping;
++    unsigned int i, j;
++    ID3D12Heap *heap;
++    HRESULT hr;
++    int fd;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.no_render_target = true;
++    desc.no_root_signature = true;
++    if (!init_test_context(&context, &desc))
++        return;
++
++    for (i = 0; i < ARRAY_SIZE(sizes); i++)
++    {
++        const UINT64 size = sizes[i] * page;
++        vkd3d_test_set_context("%u pages", (unsigned int)sizes[i]);
++        fd = dxn_shm_create(size + 2 * page);
++        ok(dxn_shm_map(fd, page, size, &mapping) == 0, "Cannot map.\n");
++        for (j = 0; j < size / 4; j++)
++            ((uint32_t *)mapping.ptr)[j] = j;
++        hr = vkd3d_open_existing_heap_from_fd(context.device, fd, page, size, D3D12_HEAP_TYPE_UPLOAD, 0, &IID_ID3D12Heap, (void **)&heap);
++        ok(hr == S_OK, "Failed to open a heap, hr %#x.\n", (int)hr);
++        close(fd);
++        if (FAILED(hr))
++            continue;
++
++        memset(&info, 0, sizeof(info));
++        info.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++        info.Width = size;
++        info.Height = info.DepthOrArraySize = info.MipLevels = info.SampleDesc.Count = 1;
++        info.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        hr = ID3D12Device_CreatePlacedResource(context.device, heap, 0, &info, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&buffer);
++        ok(hr == S_OK, "Failed to place a buffer, hr %#x.\n", (int)hr);
++        if (SUCCEEDED(hr))
++        {
++            get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, context.queue, context.list);
++            for (j = 0; j < size / 4 && ((uint32_t *)rb.data)[j] == j; j++) {}
++            ok(j == size / 4, "Wrong at %u.\n", j);
++            release_resource_readback(&rb);
++            reset_command_list(context.list, context.allocator);
++
++            /* And back. */
++            other = create_default_buffer(context.device, size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
++            {
++                uint32_t *data = malloc(size);
++                for (j = 0; j < size / 4; j++)
++                    data[j] = ~j;
++                upload_buffer_data(other, 0, size, data, context.queue, context.list);
++                free(data);
++            }
++            reset_command_list(context.list, context.allocator);
++            transition_resource_state(context.list, other, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            transition_resource_state(context.list, buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
++            ID3D12GraphicsCommandList_CopyResource(context.list, buffer, other);
++            ID3D12GraphicsCommandList_Close(context.list);
++            exec_command_list(context.queue, context.list);
++            wait_queue_idle(context.device, context.queue);
++            reset_command_list(context.list, context.allocator);
++            for (j = 0; j < size / 4 && ((uint32_t *)mapping.ptr)[j] == ~j; j++) {}
++            ok(j == size / 4, "Wrong in memory at %u.\n", j);
++            ID3D12Resource_Release(other);
++            ID3D12Resource_Release(buffer);
++        }
++        ID3D12Heap_Release(heap);
++        dxn_shm_unmap(&mapping);
++    }
++    vkd3d_test_set_context(NULL);
++    destroy_test_context(&context);
++}
+diff --git a/tests/d3d12_tests.h b/tests/d3d12_tests.h
+index ebab07f7..2d0ecbec 100644
+--- a/tests/d3d12_tests.h
++++ b/tests/d3d12_tests.h
+@@ -621,3 +621,7 @@ decl_test(test_precise_mad_dxbc);
+ decl_test(test_precise_mad_dxil);
+ decl_test(test_viewport_index_robustness_dxbc);
+ decl_test(test_viewport_index_robustness_dxil);
++#ifdef __APPLE__
++decl_test(test_shared_texture_memory);
++decl_test(test_shared_heap_memory);
++#endif
+diff --git a/tests/meson.build b/tests/meson.build
+index 8415aa8b..14f0728b 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -46,6 +46,10 @@ d3d12_test_src = [
+   'd3d12.c',
+ ]
+ 
++if vkd3d_platform == 'darwin'
++  d3d12_test_src += ['d3d12_shared_macos.c']
++endif
++
+ executable('d3d12', d3d12_test_src,
+   dependencies        : vkd3d_test_deps,
+   include_directories : vkd3d_private_includes,

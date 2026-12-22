@@ -1,0 +1,578 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+index 245404b..ab20d73 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDraw.mm
+@@ -159,36 +159,53 @@
+ 
+ #pragma mark -
+ 
+-/* Describes the draw parameters for mesh pipelines. */
++#if MVK_XCODE_14
++/* Describes a draw with a geometry shader. SPIRV-Cross writes the same structure. */
+ struct DrawInfo {
+ 	int32_t indexed;
+ 	int32_t indexSize;
+ 	uint64_t indexBuffer;
+-	uint32_t vertexStrides[kMVKMaxBufferCount];
+-	uint8_t topoStrip;
++	uint32_t vertexStrides[31];
++	uint32_t vertexDivisors[31];
++	uint32_t perInstance;
++	int32_t firstVertex;
++	uint32_t firstInstance;
++	uint32_t primitives;
++	uint32_t invocations;
++	uint8_t strip;
++	uint8_t restart;
+ };
+ 
+-static_assert(kMVKMaxBufferCount == 31,
+-              "DrawInfo.vertexStrides must match SPIRV-Cross");
++static_assert(kMVKMaxBufferCount == 31, "DrawInfo must match SPIRV-Cross");
+ 
+-static void setGeometryVertexStrides(DrawInfo& drawInfo,
+-                                     MVKCommandEncoder* cmdEncoder,
+-                                     MVKGraphicsPipeline* pipeline) {
+-	bool dynamicStride =
+-		pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
++static void drawGeometry(MVKCommandEncoder* cmdEncoder, MVKGraphicsPipeline* pipeline, DrawInfo& drawInfo,
++						 uint32_t vertexCount, uint32_t instanceCount) {
++	bool dynamicStride = pipeline->getDynamicStateFlags().has(MVKRenderStateFlag::VertexStride);
+ 	const auto& vkState = cmdEncoder->getVkGraphics();
+-
+ 	for (size_t vkIdx : pipeline->getVkVertexBuffers()) {
+-		uint32_t mtlIdx =
+-			pipeline->getMetalBufferIndexForVertexAttributeBinding((uint32_t)vkIdx);
++		uint32_t mtlIdx = pipeline->getMetalBufferIndexForVertexAttributeBinding((uint32_t)vkIdx);
+ 		if (mtlIdx >= kMVKMaxBufferCount) { continue; }
+-
+-		drawInfo.vertexStrides[mtlIdx] =
+-			dynamicStride
+-				? vkState._vertexBuffers[vkIdx].stride
+-				: pipeline->getVkVertexBindingStride((uint32_t)vkIdx);
++		drawInfo.vertexStrides[mtlIdx] = dynamicStride ? vkState._vertexBuffers[vkIdx].stride : pipeline->getVkVertexBindingStride((uint32_t)vkIdx);
++		drawInfo.vertexDivisors[mtlIdx] = pipeline->getVkVertexBindingDivisor((uint32_t)vkIdx);
++		drawInfo.perInstance |= pipeline->isVkVertexBindingPerInstance((uint32_t)vkIdx) << mtlIdx;
+ 	}
++
++	auto primitiveType = cmdEncoder->getMtlGraphics().getPrimitiveType();
++	drawInfo.strip = primitiveType == MTLPrimitiveTypeLineStrip || primitiveType == MTLPrimitiveTypeTriangleStrip;
++	if (cmdEncoder->getState().vkGraphics().isTriangleFan()) { drawInfo.strip = 2; }
++	drawInfo.restart = cmdEncoder->getState().vkGraphics().isPrimitiveRestartEnabled();
++	drawInfo.invocations = pipeline->getGeometryInvocations();
++	uint32_t corners = pipeline->getGeometryInputVertices();
++	if (vertexCount < corners || !instanceCount) { return; }
++	drawInfo.primitives = !drawInfo.strip ? vertexCount / corners : corners == 6 ? (vertexCount - 4) / 2 : vertexCount - corners + 1;
++
++	id<MTLRenderCommandEncoder> encoder = cmdEncoder->_mtlRenderEncoder;
++	[encoder setObjectBytes: &drawInfo length: sizeof(drawInfo) atIndex: pipeline->getDrawInfoBufferIndex()];
++	[encoder drawMeshThreadgroups: MTLSizeMake(drawInfo.primitives, instanceCount, 1)
++	  threadsPerObjectThreadgroup: MTLSizeMake(1, 1, 1)
++		threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
+ }
++#endif
+ 
+ #pragma mark -
+ #pragma mark MVKCmdDraw
+@@ -262,7 +279,7 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+ 
+ 	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
+-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (cmdEncoder->getState().vkGraphics().isTriangleFan() && !pipeline->isGeometryPipeline()) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -391,37 +408,9 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ #if MVK_XCODE_14
+                 } else if (pipeline->isGeometryPipeline()) {
+ 					DrawInfo drawInfo = {};
+-
+-
+-					auto primitiveType = cmdEncoder->getMtlGraphics().getPrimitiveType();
+-					int threadCount = 0;
+-					if (primitiveType == MTLPrimitiveTypePoint) {
+-						threadCount = _vertexCount;
+-					} else if (primitiveType == MTLPrimitiveTypeLine) {
+-						threadCount = _vertexCount / 2;
+-					} else if (primitiveType == MTLPrimitiveTypeLineStrip) {
+-						threadCount = _vertexCount - 1;
+-						drawInfo.topoStrip = true;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangle) {
+-						threadCount = _vertexCount / 3;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangleStrip) {
+-						threadCount = _vertexCount - 2;
+-						drawInfo.topoStrip = true;
+-					} else {
+-						reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported primitive type: %lu", primitiveType);
+-					}
+-
+-					if (_firstVertex) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First vertex not supported yet.");
+-					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+-
+-					setGeometryVertexStrides(drawInfo, cmdEncoder, pipeline);
+-					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo
+-														 length: sizeof(drawInfo)
+-														atIndex: pipeline->getDrawInfoBufferIndex()];
+-
+-					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups: MTLSizeMake(threadCount, _instanceCount, 1)
+-											threadsPerObjectThreadgroup: MTLSizeMake(1, 1, 1)
+-											  threadsPerMeshThreadgroup: MTLSizeMake(1, 1, 1)];
++					drawInfo.firstVertex = _firstVertex;
++					drawInfo.firstInstance = _firstInstance;
++					drawGeometry(cmdEncoder, pipeline, drawInfo, _vertexCount, _instanceCount);
+ #endif
+                 } else {
+                     MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+@@ -508,7 +497,7 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ 	auto& dvcLimits = cmdEncoder->getDeviceProperties().limits;
+ 
+ 	// Metal doesn't support triangle fans, so encode it as triangles via an indexed indirect triangles command instead.
+-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (cmdEncoder->getState().vkGraphics().isTriangleFan() && !pipeline->isGeometryPipeline()) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -684,35 +673,9 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ 
+ 					[cmdEncoder->_mtlRenderEncoder useResource: ibb.mtlBuffer usage: MTLResourceUsageRead stages: MTLRenderStageObject];
+ 
+-					auto primitiveType = cmdEncoder->getMtlGraphics().getPrimitiveType();
+-					int threadCount = 0;
+-					if (primitiveType == MTLPrimitiveTypePoint) {
+-						threadCount = _indexCount;
+-					} else if (primitiveType == MTLPrimitiveTypeLine) {
+-						threadCount = _indexCount / 2;
+-					} else if (primitiveType == MTLPrimitiveTypeLineStrip) {
+-						drawInfo.topoStrip = true;
+-						threadCount = _indexCount - 1;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangle) {
+-						threadCount = _indexCount / 3;
+-					} else if (primitiveType == MTLPrimitiveTypeTriangleStrip) {
+-						drawInfo.topoStrip = true;
+-						threadCount = _indexCount - 2;
+-					} else {
+-						reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported primitive type %lu.", primitiveType);
+-					}
+-
+-					if (_vertexOffset) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Vertex offset not supported yet.");
+-					if (_firstInstance) reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "First instance not supported yet.");
+-
+-					setGeometryVertexStrides(drawInfo, cmdEncoder, pipeline);
+-					[cmdEncoder->_mtlRenderEncoder setObjectBytes: &drawInfo
+-														 length: sizeof(drawInfo)
+-														atIndex: pipeline->getDrawInfoBufferIndex()];
+-
+-					[cmdEncoder->_mtlRenderEncoder drawMeshThreadgroups:MTLSizeMake(threadCount, _instanceCount, 1)
+-											threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+-											  threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++					drawInfo.firstVertex = _vertexOffset;
++					drawInfo.firstInstance = _firstInstance;
++					drawGeometry(cmdEncoder, pipeline, drawInfo, _indexCount, _instanceCount);
+ #endif
+                 } else {
+                     MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
+@@ -838,7 +801,7 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ #endif
+ 
+ 	// Metal doesn't support triangle fans, so encode it as indexed indirect triangles instead.
+-	if (pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
++	if (cmdEncoder->getState().vkGraphics().isTriangleFan() && !pipeline->isGeometryPipeline()) {
+ 		encodeIndexedIndirect(cmdEncoder);
+ 		return;
+ 	}
+@@ -1141,7 +1104,7 @@ static void setGeometryVertexStrides(DrawInfo& drawInfo,
+ 	vtxAdjmts.mtlIndexType = ibb.mtlIndexType;
+ 	vtxAdjmts.isMultiView = (cmdEncoder->getSubpass()->isMultiview() &&
+ 							 cmdEncoder->getPhysicalDevice()->canUseInstancingForMultiview());
+-	vtxAdjmts.isTriangleFan = pipeline->getVkPrimitiveTopology() == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
++	vtxAdjmts.isTriangleFan = cmdEncoder->getState().vkGraphics().isTriangleFan();
+ #if MVK_USE_METAL_PRIVATE_API
+ 	// With private APIs for primitive restart, we need to handle disabled restart and raw Uint8 indices.
+ 	vtxAdjmts.isPrimRestart = cmdEncoder->getState().vkGraphics().isPrimitiveRestartEnabled();
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+index a6578fe..68dc1b3 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdRendering.mm
+@@ -549,7 +549,9 @@ void mvkPopulateFromOrFillAscending(Vec& dst, const uint32_t* pSrc, size_t count
+ #pragma mark MVKCmdSetPrimitiveTopology
+ 
+ void MVKCmdSetPrimitiveTopology::encode(MVKCommandEncoder* cmdEncoder) {
+-	cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology)._renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
++	auto& renderState = cmdEncoder->getState().updateDynamicState(MVKRenderStateFlag::PrimitiveTopology)._renderState;
++	renderState.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_value);
++	renderState.isTriangleFan = _value == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+ }
+ 
+ 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 7915564..3d6eb2a 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -1337,9 +1337,11 @@ static bool shouldStartNewEncoder(MVKCommandUse prev, MVKCommandUse next) {
+     if ( !_pActivatedQueries ) { return; }
+ 
+     MVKActivatedQueries* pAQs = _pActivatedQueries;
++    for (auto& qryPair : *pAQs) { qryPair.first->retain(); }
+     [_mtlCmdBuffer addCompletedHandler: ^(id<MTLCommandBuffer> mtlCmdBuff) {
+         for (auto& qryPair : *pAQs) {
+             qryPair.first->finishQueries(qryPair.second.contents());
++            qryPair.first->release();
+         }
+         delete pAQs;
+     }];
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+index fccf577..cb638e9 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.h
+@@ -236,6 +236,9 @@ struct MVKVulkanGraphicsCommandEncoderState: public MVKVulkanCommonEncoderState
+ 	uint32_t getPatchControlPoints() const {
+ 		return pickRenderState(MVKRenderStateFlag::PatchControlPoints).patchControlPoints;
+ 	}
++	bool isTriangleFan() const {
++		return pickRenderState(MVKRenderStateFlag::PrimitiveTopology).isTriangleFan;
++	}
+ 	bool isPrimitiveRestartEnabled() const {
+ 		return pickRenderState(MVKRenderStateFlag::PrimitiveRestartEnable).enable.has(MVKRenderStateEnableFlag::PrimitiveRestart);
+ 	}
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+index 6e4535b..75c8a72 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -771,7 +771,9 @@ static void bindMetalResources(id<MTLCommandEncoder> encoder,
+ 	executeBindOps(encoder, mvkEncoder, common, implicitBufferData, resources.bindScript.ops.contents(), useResourceStage, resources.needsRobustBufferAccess2, exists, bindings, binder);
+ 
+ 	MVKMetalSharedCommandEncoderState& mtlShared = mvkEncoder.getState().mtlShared();
+-	if (resources.usesPhysicalStorageBufferAddresses && !isCompatible(mtlShared._gpuAddressableResourceStages, useResourceStage)) {
++	if (resources.usesPhysicalStorageBufferAddresses &&
++		!(mvkEncoder.getDevice()->hasResidencySet() && mvkEncoder.isUsingMetalArgumentBuffers()) &&
++		!isCompatible(mtlShared._gpuAddressableResourceStages, useResourceStage)) {
+ 		if (mtlShared._gpuAddressableResourceStages == MVKResourceUsageStages::None)
+ 			mtlShared._gpuAddressableResourceStages = useResourceStage;
+ 		else
+@@ -1508,7 +1510,9 @@ static uint32_t getSampleCount(VkSampleCountFlags vk) {
+ 			}
+ 		}
+ #endif
+-#if MVK_USE_METAL_PRIVATE_API
++// This only works in Metal's OpenGL mode, which also moves the near clipping plane to where OpenGL has it. That is wrong
++// for Vulkan, so we do without the mode, and strips always end at the restart index.
++#if 0
+ 		if (anyStateNeeded.has(MVKRenderStateFlag::PrimitiveRestartEnable) &&
+ 		    mvkEncoder.getMVKConfig().useMetalPrivateAPI &&
+ 		    [mvkEncoder._mtlRenderEncoder respondsToSelector:@selector(setPrimitiveRestartEnabled:index:)])
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+index 64fe5f9..910fd6d 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm
+@@ -1051,10 +1051,10 @@ static void writeDescriptorSetGPUBuffer(
+ 					VkDeviceSize bufSize = buf->getByteCount();
+ 					VkDeviceSize maxRange = info->offset < bufSize ? bufSize - info->offset : 0;
+ 					VkDeviceSize range = info->range == VK_WHOLE_SIZE ? maxRange : std::min(info->range, maxRange);
+-					reinterpret_cast<uint32_t*>(base + auxOffsets[binding.auxIndex])[i] = static_cast<uint32_t>(range);
++					reinterpret_cast<uint32_t*>(base + auxOffsets[binding.auxIndex])[start + i] = static_cast<uint32_t>(range);
+ 				} else {
+ 					enc.setNullBuffer();
+-					reinterpret_cast<uint32_t*>(base + auxOffsets[binding.auxIndex])[i] = 0;
++					reinterpret_cast<uint32_t*>(base + auxOffsets[binding.auxIndex])[start + i] = 0;
+ 				}
+ 				break;
+ 			}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index e451619..b6af117 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -3116,11 +3116,12 @@
+ 
+     _properties.limits.sparseAddressSpaceSize = 0;
+ 
+-    _properties.limits.maxGeometryShaderInvocations = 0;
+-    _properties.limits.maxGeometryInputComponents = 0;
+-    _properties.limits.maxGeometryOutputComponents = 0;
+-    _properties.limits.maxGeometryOutputVertices = 0;
+-    _properties.limits.maxGeometryTotalOutputComponents = 0;
++    bool geometry = _features.geometryShader;
++    _properties.limits.maxGeometryShaderInvocations = geometry ? 32 : 0;
++    _properties.limits.maxGeometryInputComponents = geometry ? 128 : 0;
++    _properties.limits.maxGeometryOutputComponents = geometry ? 128 : 0;
++    _properties.limits.maxGeometryOutputVertices = geometry ? 256 : 0;
++    _properties.limits.maxGeometryTotalOutputComponents = geometry ? 1024 : 0;
+ }
+ 
+ #if MVK_MACOS
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index bb0f8b3..69e90d0 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -324,6 +324,10 @@ public:
+ 	/** Returns the stride for the given vertex buffer binding (only valid for static strides) */
+ 	uint32_t getVertexStride(uint32_t binding) const { return _vertexStrides[binding]; }
+ 	uint32_t getVkVertexBindingStride(uint32_t binding) const { return _vkVertexBindingStrides[binding]; }
++	uint32_t getVkVertexBindingDivisor(uint32_t binding) const { return _vkVertexBindingDivisors[binding]; }
++	bool isVkVertexBindingPerInstance(uint32_t binding) const { return _vkPerInstanceBindings >> binding & 1; }
++	uint32_t getGeometryInputVertices() const { return _geometryInputVertices; }
++	uint32_t getGeometryInvocations() const { return _geometryInvocations; }
+ 	const VkViewport* getViewports() const { return _viewports; }
+ 	const VkRect2D* getScissors() const { return _scissors; }
+ 	const MTLSamplePosition* getSampleLocations() const { return _sampleLocations; }
+@@ -411,6 +415,11 @@ protected:
+ 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
+ 	uint32_t _vertexStrides[kMVKMaxBufferCount] = {};
+ 	uint32_t _vkVertexBindingStrides[kMVKMaxBufferCount] = {};
++	uint32_t _vkVertexBindingDivisors[kMVKMaxBufferCount] = {};
++	uint32_t _vkPerInstanceBindings = 0;
++	uint32_t _geometryInputVertices = 3;
++	uint32_t _geometryInvocations = 1;
++	void readGeometryModes(const std::vector<uint32_t>& spirv);
+ 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};
+ 
+ 	id<MTLComputePipelineState> _mtlTessVertexStageState = nil;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index c3a8561..23c3d84 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -931,6 +931,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	}
+ 
+ 	_staticStateData.primitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
++	_staticStateData.isTriangleFan = _vkPrimitiveTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+ 	_staticStateData.enable.set(MVKRenderStateEnableFlag::PrimitiveRestart, primitiveRestart);
+ 
+ #if MVK_USE_METAL_PRIVATE_API
+@@ -1306,6 +1307,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+         plDesc.rasterSampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
+     }
+ 
++    readGeometryModes(_geometryModule->getSPIRV());
+     if (!addVertexShaderToPipeline(plDesc, pCreateInfo, shaderConfig, pVertexSS, pVertexFB))
+         return nullptr;
+ 
+@@ -1320,6 +1322,17 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+             _mtlVertexBuffers.set(vbIdx);
+             _vkVertexBuffers.set(pVKVB->binding);
+             _vkVertexBindingStrides[pVKVB->binding] = pVKVB->stride;
++            _vkVertexBindingDivisors[pVKVB->binding] = 1;
++            if (pVKVB->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) { _vkPerInstanceBindings |= 1u << pVKVB->binding; }
++        }
++    }
++
++    for (const auto* next = (VkBaseInStructure*)pVI->pNext; next; next = next->pNext) {
++        if (next->sType != VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO) { continue; }
++        auto* divisors = (const VkPipelineVertexInputDivisorStateCreateInfo*)next;
++        for (uint32_t i = 0; i < divisors->vertexBindingDivisorCount; i++) {
++            auto& divisor = divisors->pVertexBindingDivisors[i];
++            if (divisor.binding < kMVKMaxBufferCount) { _vkVertexBindingDivisors[divisor.binding] = divisor.divisor; }
+         }
+     }
+ 
+@@ -1815,6 +1828,24 @@ static MSLShaderVariableFormat mvkMSLMeshVertexMemoryFormat(MTLVertexFormat f) {
+ 
+ #if MVK_XCODE_14
+ 
++// The kind of primitives a geometry shader takes, and how often it runs for each.
++void MVKGraphicsPipeline::readGeometryModes(const std::vector<uint32_t>& spirv) {
++	for (size_t i = 5; i < spirv.size(); i += std::max(1u, spirv[i] >> 16)) {
++		uint32_t op = spirv[i] & 0xffff;
++		if (op == spv::OpFunction) { break; }
++		if (op != spv::OpExecutionMode || i + 2 >= spirv.size()) { continue; }
++		switch (spirv[i + 2]) {
++			case spv::ExecutionModeInvocations:             if (i + 3 < spirv.size()) { _geometryInvocations = spirv[i + 3]; } break;
++			case spv::ExecutionModeInputPoints:             _geometryInputVertices = 1; break;
++			case spv::ExecutionModeInputLines:              _geometryInputVertices = 2; break;
++			case spv::ExecutionModeTriangles:               _geometryInputVertices = 3; break;
++			case spv::ExecutionModeInputLinesAdjacency:     _geometryInputVertices = 4; break;
++			case spv::ExecutionModeInputTrianglesAdjacency: _geometryInputVertices = 6; break;
++			default: break;
++		}
++	}
++}
++
+ bool MVKGraphicsPipeline::addVertexShaderToPipeline(MTLMeshRenderPipelineDescriptor* plDesc,
+                                                     const VkGraphicsPipelineCreateInfo* pCreateInfo,
+                                                     SPIRVToMSLConversionConfiguration& shaderConfig,
+@@ -1835,15 +1866,10 @@ static MSLShaderVariableFormat mvkMSLMeshVertexMemoryFormat(MTLVertexFormat f) {
+ 	shaderConfig.options.mslOptions.robust_buffer_access2 = shouldEnableRobustBufferAccess2(this, pCreateInfo, pVertexSS);
+ 	shaderConfig.options.mslOptions.robust_image_access2 = shouldEnableRobustImageAccess2(this, pCreateInfo, pVertexSS);
+ 
+-	auto mtlPrimitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
+-	if (mtlPrimitiveType == MTLPrimitiveTypeTriangleStrip)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::TriangleStrip;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypeTriangle)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Triangles;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypePoint)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Points;
+-	else
+-		reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported topology: %lu", mtlPrimitiveType);
++	using Topology = CompilerMSL::Options::PrimitiveTopology;
++	shaderConfig.options.mslOptions.input_primitive_type =
++		_geometryInputVertices == 1 ? Topology::Points : _geometryInputVertices == 2 ? Topology::Lines :
++		_geometryInputVertices == 4 ? Topology::LinesAdjacency : _geometryInputVertices == 6 ? Topology::TrianglesAdjacency : Topology::Triangles;
+ 
+ 	addVertexInputToShaderConversionConfig(shaderConfig, pCreateInfo);
+ 
+@@ -1880,15 +1906,10 @@ static MSLShaderVariableFormat mvkMSLMeshVertexMemoryFormat(MTLVertexFormat f) {
+ 	shaderConfig.options.mslOptions.robust_buffer_access2 = shouldEnableRobustBufferAccess2(this, pCreateInfo, pGeometrySS);
+ 	shaderConfig.options.mslOptions.robust_image_access2 = shouldEnableRobustImageAccess2(this, pCreateInfo, pGeometrySS);
+ 
+-	auto mtlPrimitiveType = mvkMTLPrimitiveTypeFromVkPrimitiveTopology(_vkPrimitiveTopology);
+-	if (mtlPrimitiveType == MTLPrimitiveTypeTriangleStrip)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::TriangleStrip;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypeTriangle)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Triangles;
+-	else if (mtlPrimitiveType == MTLPrimitiveTypePoint)
+-		shaderConfig.options.mslOptions.input_primitive_type = CompilerMSL::Options::PrimitiveTopology::Points;
+-	else
+-		reportMessage(MVK_CONFIG_LOG_LEVEL_ERROR, "Unsupported topology: %lu", mtlPrimitiveType);
++	using Topology = CompilerMSL::Options::PrimitiveTopology;
++	shaderConfig.options.mslOptions.input_primitive_type =
++		_geometryInputVertices == 1 ? Topology::Points : _geometryInputVertices == 2 ? Topology::Lines :
++		_geometryInputVertices == 4 ? Topology::LinesAdjacency : _geometryInputVertices == 6 ? Topology::TrianglesAdjacency : Topology::Triangles;
+ 
+ 	addPrevStageOutputToShaderConversionConfig(shaderConfig, vertexOutputs);
+ 
+@@ -2058,7 +2079,7 @@ static MSLShaderVariableFormat mvkMSLMeshVertexMemoryFormat(MTLVertexFormat f) {
+ 		shaderConfig.options.mslOptions.for_mesh_pipeline = false;
+ 		if (_isRasterizing && pCreateInfo->pMultisampleState) {		// Must ignore allowed bad pMultisampleState pointer if rasterization disabled
+ #if MVK_USE_METAL_PRIVATE_API
+-			if (!getMVKConfig().useMetalPrivateAPI) {
++			{
+ #endif
+ 				if (pCreateInfo->pMultisampleState->pSampleMask && pCreateInfo->pMultisampleState->pSampleMask[0] != 0xffffffff) {
+ 					shaderConfig.options.mslOptions.additional_fixed_sample_mask = pCreateInfo->pMultisampleState->pSampleMask[0];
+@@ -2613,8 +2634,17 @@ static MSLShaderVariableFormat mvkMSLMeshVertexMemoryFormat(MTLVertexFormat f) {
+         si.shaderVar.stride = pVKVB->stride;
+ 
+         if (shaderConfig.options.mslOptions.for_mesh_pipeline) {
+-            si.shaderVar.vecsize = vertexFormatInfo[pVKVA->format].num_elements;
+-            si.shaderVar.normalized = vertexFormatInfo[pVKVA->format].normalized;
++            if (pVKVA->format < sizeof(vertexFormatInfo) / sizeof(vertexFormatInfo[0])) {
++                si.shaderVar.vecsize = vertexFormatInfo[pVKVA->format].num_elements;
++                si.shaderVar.normalized = vertexFormatInfo[pVKVA->format].normalized;
++            }
++            si.shaderVar.stride = MSL_VERTEX_PACKING_NONE;
++            if (pVKVA->format >= VK_FORMAT_B8G8R8A8_UNORM && pVKVA->format <= VK_FORMAT_B8G8R8A8_SINT) {
++                si.shaderVar.stride = MSL_VERTEX_PACKING_BGRA;
++            } else if (pVKVA->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
++                si.shaderVar.stride = MSL_VERTEX_PACKING_10_10_10_2;
++                si.shaderVar.vecsize = 4;
++            }
+             si.shaderVar.binding = getDevice()->getMetalBufferIndexForVertexAttributeBinding(pVKVA->binding);
+         }
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm b/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm
+index 8c4497f..6a58e8e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm
+@@ -286,10 +286,6 @@ - (void)setOpenGLModeEnabled:(BOOL)enabled;
+ 		if ([mtlRPDesc respondsToSelector: @selector(setDitherEnabled:)]) {
+ 			[mtlRPDesc setDitherEnabled:_isDitheringEnabled];
+ 		}
+-		if ([mtlRPDesc respondsToSelector: @selector(setOpenGLModeEnabled:)]) {
+-			// Unlocks APIs such as setPrimitiveRestartEnabled.
+-			[mtlRPDesc setOpenGLModeEnabled:true];
+-		}
+ 	}
+ #endif
+ }
+diff --git a/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.h b/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.h
+index 2c8283f..46f775b 100644
+--- a/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.h
++++ b/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.h
+@@ -59,6 +59,9 @@
+ @interface MTLMeshRenderPipelineDescriptor (MoltenVK)
+ 
+ @property(nonatomic, readwrite) MTLPrimitiveTopologyClass inputPrimitiveTopologyMVK;
++@property(nonatomic, readwrite) NSUInteger sampleMaskMVK;
++@property(nonatomic, readwrite, getter=isLogicOperationEnabledMVK) BOOL logicOperationEnabledMVK;
++@property(nonatomic, readwrite) NSUInteger logicOperationMVK;
+ 
+ @end
+ 
+diff --git a/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.m b/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.m
+index 131362b..d9fe143 100644
+--- a/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.m
++++ b/MoltenVK/MoltenVK/OS/MTLRenderPipelineDescriptor+MoltenVK.m
+@@ -90,8 +90,71 @@ - (void)setLogicOperationMVK: (NSUInteger)op {
+ 
+ #if MVK_XCODE_14
+ 
++#if MVK_USE_METAL_PRIVATE_API
++
++// These properties aren't public yet.
++@interface MTLMeshRenderPipelineDescriptor ()
++
++@property(nonatomic, readwrite) NSUInteger sampleMask;
++@property(nonatomic, readwrite) float sampleCoverage;
++
++- (BOOL)isLogicOperationEnabled;
++- (void)setLogicOperationEnabled: (BOOL)enable;
++- (MTLLogicOperation)logicOperation;
++- (void)setLogicOperation: (MTLLogicOperation)op;
++
++@end
++#endif
++
+ @implementation MTLMeshRenderPipelineDescriptor (MoltenVK)
+ 
++-(NSUInteger) sampleMaskMVK {
++#if MVK_USE_METAL_PRIVATE_API
++	if ( [self respondsToSelector: @selector(sampleMask)] ) { return self.sampleMask; }
++#endif
++	return 0xFFFFFFFFFFFFFFFFULL;
++}
++
++-(void) setSampleMaskMVK: (NSUInteger) mask {
++#if MVK_USE_METAL_PRIVATE_API
++	if ([self respondsToSelector: @selector(setSampleMask:)]) { self.sampleMask = mask; }
++#endif
++}
++
++- (BOOL)isLogicOperationEnabledMVK {
++#if MVK_USE_METAL_PRIVATE_API
++	if ([self respondsToSelector:@selector(isLogicOperationEnabled)]) {
++		return [self isLogicOperationEnabled];
++	}
++#endif
++	return NO;
++}
++
++- (void)setLogicOperationEnabledMVK: (BOOL)enable {
++#if MVK_USE_METAL_PRIVATE_API
++	if ([self respondsToSelector:@selector(setLogicOperationEnabled:)]) {
++		[self setLogicOperationEnabled: enable];
++	}
++#endif
++}
++
++- (NSUInteger)logicOperationMVK {
++#if MVK_USE_METAL_PRIVATE_API
++	if ([self respondsToSelector:@selector(logicOperation)]) {
++		return [self logicOperation];
++	}
++#endif
++	return 3 /* MTLLogicOperationCopy */;
++}
++
++- (void)setLogicOperationMVK: (NSUInteger)op {
++#if MVK_USE_METAL_PRIVATE_API
++	if ([self respondsToSelector:@selector(setLogicOperation:)]) {
++		[self setLogicOperation: (MTLLogicOperation)op];
++	}
++#endif
++}
++
+ -(MTLPrimitiveTopologyClass) inputPrimitiveTopologyMVK {
+     return MTLPrimitiveTopologyClassUnspecified;
+ }
+diff --git a/MoltenVK/MoltenVK/Utility/MVKStateTracking.h b/MoltenVK/MoltenVK/Utility/MVKStateTracking.h
+index b704777..a5eba0f 100644
+--- a/MoltenVK/MoltenVK/Utility/MVKStateTracking.h
++++ b/MoltenVK/MoltenVK/Utility/MVKStateTracking.h
+@@ -324,6 +324,7 @@ struct MVKRenderStateData {
+ 	uint8_t cullMode = MTLCullModeNone;
+ 	uint8_t frontFace = MTLWindingClockwise;
+ 	uint8_t primitiveType = MTLPrimitiveTypePoint;
++	bool isTriangleFan = false;
+ 	MVKPolygonMode polygonMode = MVKPolygonMode::Fill;
+ 	MVKLineRasterizationMode lineRasterizationMode = MVKLineRasterizationMode::Default;
+ 	MVKRenderStateEnableFlags enable;

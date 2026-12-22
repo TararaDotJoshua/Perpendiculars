@@ -9,6 +9,9 @@
 //! So this makes the memory of a shared picture itself, which macOS gives out filled with zeros, and
 //! has DXMT open it as if it came from another program. There is nothing left to fill then. For the
 //! few kinds where that does not work, it waits until DXMT has filled the picture.
+//!
+//! The render server asks this library for everything that is not part of Direct3D itself. That
+//! includes one function of Direct3D 12, which comes from vkd3d-proton.
 #![allow(unsafe_code)]
 
 mod later;
@@ -157,10 +160,19 @@ fn library() -> Option<*mut c_void> {
 }
 
 fn load() -> Option<*mut c_void> {
+    let library = load_next_to_this(c"dxmt-native.framework/dxmt-native");
+    if library.is_none() {
+        eprintln!("cannot load DXMT");
+    }
+    library
+}
+
+/// Loads a library that is in the same folder as this one, or a folder in there.
+fn load_next_to_this(name: &CStr) -> Option<*mut c_void> {
     // SAFETY: only asks where this function is. The answer lives as long as this library.
     let own = unsafe {
         let mut found: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(load as *const c_void, &mut found) == 0 {
+        if libc::dladdr(load_next_to_this as *const c_void, &mut found) == 0 {
             return None;
         }
         CStr::from_ptr(found.dli_fname)
@@ -172,15 +184,11 @@ fn load() -> Option<*mut c_void> {
             "/../../target/graphics"
         ));
     }
-    let path = folder.join("dxmt-native.framework/dxmt-native");
+    let path = folder.join(OsStr::from_bytes(name.to_bytes()));
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: loading DXMT only sets up its own variables.
+    // SAFETY: loading DXMT or vkd3d-proton only sets up its own variables.
     let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if library.is_null() {
-        eprintln!("cannot load DXMT");
-        return None;
-    }
-    Some(library)
+    (!library.is_null()).then_some(library)
 }
 
 /// # Safety
@@ -235,6 +243,42 @@ pass_on! {
         -> Outcome, or FAILED;
     dxmt_d3d11_buffer_external_cookie(buffer: Object, mapped: *const c_void, cookie: *mut u32)
         -> c_int, or -1;
+}
+
+type OpenHeap =
+    unsafe extern "C" fn(Object, c_int, u64, u64, u32, u32, *const c_void, *mut Object) -> Outcome;
+
+/// Makes a heap of Direct3D 12 from memory of the guest, so that nobody has to copy it. DXMT has no
+/// Direct3D 12, so this one is from vkd3d-proton.
+///
+/// # Safety
+///
+/// As `dxn_native.h` says. `device` has to be a device of vkd3d-proton.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxmt_open_existing_heap_from_fd(
+    device: Object,
+    file: c_int,
+    offset: u64,
+    size: u64,
+    kind: u32,
+    flags: u32,
+    id: *const c_void,
+    heap: *mut Object,
+) -> Outcome {
+    static OPEN: OnceLock<Option<OpenHeap>> = OnceLock::new();
+    let open = OPEN.get_or_init(|| {
+        let library = load_next_to_this(c"direct3d12/libvkd3d-proton-d3d12.dylib")?;
+        // SAFETY: this is the type of the function with this name.
+        unsafe {
+            let open = libc::dlsym(library, c"vkd3d_open_existing_heap_from_fd".as_ptr());
+            (!open.is_null()).then(|| transmute_copy(&open))
+        }
+    });
+    match open {
+        // SAFETY: the caller promises it.
+        Some(open) => unsafe { open(device, file, offset, size, kind, flags, id, heap) },
+        None => FAILED,
+    }
 }
 
 /// # Safety

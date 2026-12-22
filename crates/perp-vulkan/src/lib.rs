@@ -1,22 +1,18 @@
-//! A Vulkan driver that hands everything to MoltenVK, except for what does not work there. Without
+//! A Vulkan driver that hands everything to MoltenVK, except for what does not work well there. Without
 //! it, Mesa's OpenGL draws nothing. The render server loads it again for each program of the guest.
 //!
-//! - MoltenVK can check the bounds of buffers in shaders. For arrays of buffers it then writes
-//!   shaders that Metal refuses, and Mesa puts all of its constants into such arrays. So this hides
-//!   the feature.
-//! - In OpenGL, the last corner of a triangle decides about flat colours, and in Metal the first one.
-//!   Mesa would send all triangles through a geometry shader for that, which is slow and does not
-//!   work in all cases. So this promises to use the last corner, but uses the first. That only shows
-//!   where corners of a flat triangle have different colours.
+//! - MoltenVK can check the bounds of buffers in shaders. Mesa asks for that wherever it can, and then
+//!   every shader does it. OpenGL does not need it, and shaders that read much from buffers take 40 %
+//!   longer. So this hides the feature.
 //! - MoltenVK either cuts off what lies before or behind the depth range, or moves it into the range.
 //!   Only its name for that differs from the extension that Mesa wants for OpenGL 3.2 and later.
 //! - OpenGL 3.3 has corners with coordinates of 10 bits in eight variants. MoltenVK has the two that
 //!   programs use. The others get the closest of them: whole numbers become fractions of the largest
 //!   one, and red and blue are swapped.
-//!
-//! Geometry shaders stay off: MoltenVK offers them, but with limits of zero, and translates many of them
-//! wrongly. With these limits, OpenGL programs get an ordinary error for such a shader. With higher
-//! ones, the shader would end the whole connection to the graphics card.
+//! - MoltenVK lets programs copy straight between their memory and images, but then cannot make images
+//!   for depth. Mesa asks for these copies wherever it can. So this hides them.
+//! - Mesa draws dashed lines with two shaders of its own, and does not always give the position in the
+//!   dash the same place in both. Apple's compiler crashes on that. So this gives it a fixed place.
 #![allow(unsafe_code)]
 
 use ash::vk;
@@ -32,16 +28,24 @@ type GetForInstance = unsafe extern "system" fn(vk::Instance, *const c_char) -> 
 type Negotiate = unsafe extern "system" fn(*mut u32) -> vk::Result;
 
 /// The extensions that this adds.
-const ADDED: [vk::ExtensionProperties; 2] = [
-    extension(
-        vk::EXT_PROVOKING_VERTEX_NAME,
-        vk::EXT_PROVOKING_VERTEX_SPEC_VERSION,
-    ),
-    extension(
-        vk::EXT_DEPTH_CLIP_ENABLE_NAME,
-        vk::EXT_DEPTH_CLIP_ENABLE_SPEC_VERSION,
-    ),
-];
+const ADDED: [vk::ExtensionProperties; 1] = [extension(
+    vk::EXT_DEPTH_CLIP_ENABLE_NAME,
+    vk::EXT_DEPTH_CLIP_ENABLE_SPEC_VERSION,
+)];
+
+/// The extensions that this hides.
+const HIDDEN: [&CStr; 1] = [vk::EXT_HOST_IMAGE_COPY_NAME];
+
+/// `VkPhysicalDeviceVulkan14Features`, which `ash` does not know yet.
+const VULKAN_1_4_FEATURES: vk::StructureType = vk::StructureType::from_raw(55);
+
+#[repr(C)]
+struct Vulkan14Features {
+    start: vk::BaseOutStructure<'static>,
+    before: [vk::Bool32; 19],
+    host_image_copy: vk::Bool32,
+    push_descriptor: vk::Bool32,
+}
 
 const fn extension(name: &CStr, spec_version: u32) -> vk::ExtensionProperties {
     let mut extension = vk::ExtensionProperties {
@@ -145,12 +149,12 @@ pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
 
 /// MoltenVK's functions that ours stand in front of. Some have two names, but they do the same.
 static FEATURES: OnceLock<vk::PFN_vkGetPhysicalDeviceFeatures2> = OnceLock::new();
-static PROPERTIES: OnceLock<vk::PFN_vkGetPhysicalDeviceProperties2> = OnceLock::new();
 static EXTENSIONS: OnceLock<vk::PFN_vkEnumerateDeviceExtensionProperties> = OnceLock::new();
 static CREATE_DEVICE: OnceLock<vk::PFN_vkCreateDevice> = OnceLock::new();
 static FORMAT: OnceLock<vk::PFN_vkGetPhysicalDeviceFormatProperties> = OnceLock::new();
 static FORMAT_2: OnceLock<vk::PFN_vkGetPhysicalDeviceFormatProperties2> = OnceLock::new();
 static GET_FOR_DEVICE: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
+static CREATE_SHADER: OnceLock<vk::PFN_vkCreateShaderModule> = OnceLock::new();
 static CREATE_PIPELINES: OnceLock<vk::PFN_vkCreateGraphicsPipelines> = OnceLock::new();
 
 /// Keeps MoltenVK's function and gives ours.
@@ -180,12 +184,6 @@ unsafe fn find(get: GetForInstance, instance: vk::Instance, name: *const c_char)
                     features
                 )
             }
-            b"vkGetPhysicalDeviceProperties2" | b"vkGetPhysicalDeviceProperties2KHR" => replace!(
-                theirs,
-                PROPERTIES,
-                vk::PFN_vkGetPhysicalDeviceProperties2,
-                properties
-            ),
             b"vkGetPhysicalDeviceFormatProperties" => replace!(
                 theirs,
                 FORMAT,
@@ -218,6 +216,12 @@ unsafe fn find(get: GetForInstance, instance: vk::Instance, name: *const c_char)
                     get_for_device
                 )
             }
+            b"vkCreateShaderModule" => replace!(
+                theirs,
+                CREATE_SHADER,
+                vk::PFN_vkCreateShaderModule,
+                create_shader
+            ),
             b"vkCreateGraphicsPipelines" => replace!(
                 theirs,
                 CREATE_PIPELINES,
@@ -234,6 +238,12 @@ unsafe extern "system" fn get_for_device(device: vk::Device, name: *const c_char
     unsafe {
         let theirs = GET_FOR_DEVICE.get()?(device, name)?;
         match CStr::from_ptr(name).to_bytes() {
+            b"vkCreateShaderModule" => replace!(
+                theirs,
+                CREATE_SHADER,
+                vk::PFN_vkCreateShaderModule,
+                create_shader
+            ),
             b"vkCreateGraphicsPipelines" => replace!(
                 theirs,
                 CREATE_PIPELINES,
@@ -275,14 +285,16 @@ unsafe extern "system" fn features(
                 let robustness = place.cast::<vk::PhysicalDeviceRobustness2FeaturesEXT<'_>>();
                 (*robustness).robust_buffer_access2 = vk::FALSE;
             }
-            vk::StructureType::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT => {
-                let vertex = place.cast::<vk::PhysicalDeviceProvokingVertexFeaturesEXT<'_>>();
-                (*vertex).provoking_vertex_last = vk::TRUE;
-                (*vertex).transform_feedback_preserves_provoking_vertex = vk::FALSE;
-            }
             vk::StructureType::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
                 let clip = place.cast::<vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>>();
                 (*clip).depth_clip_enable = vk::TRUE;
+            }
+            vk::StructureType::PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT => {
+                let copy = place.cast::<vk::PhysicalDeviceHostImageCopyFeaturesEXT<'_>>();
+                (*copy).host_image_copy = vk::FALSE;
+            }
+            VULKAN_1_4_FEATURES => {
+                (*place.cast::<Vulkan14Features>()).host_image_copy = vk::FALSE;
             }
             // `create_pipelines` has to know it.
             vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
@@ -292,27 +304,6 @@ unsafe extern "system" fn features(
                 (*dynamic).extended_dynamic_state3_depth_clip_enable = vk::FALSE;
             }
             _ => {}
-        });
-    }
-}
-
-unsafe extern "system" fn properties(
-    device: vk::PhysicalDevice,
-    properties: *mut vk::PhysicalDeviceProperties2<'_>,
-) {
-    let Some(get) = PROPERTIES.get() else {
-        return;
-    };
-    // SAFETY: as in `features`.
-    unsafe {
-        get(device, properties);
-        each(properties.cast(), |place| {
-            if (*place).s_type == vk::StructureType::PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT
-            {
-                let vertex = place.cast::<vk::PhysicalDeviceProvokingVertexPropertiesEXT<'_>>();
-                (*vertex).provoking_vertex_mode_per_pipeline = vk::TRUE;
-                (*vertex).transform_feedback_preserves_triangle_fan_provoking_vertex = vk::FALSE;
-            }
         });
     }
 }
@@ -397,6 +388,11 @@ unsafe extern "system" fn extensions(
             return result;
         }
         all.truncate(found as usize);
+        all.retain(|extension| {
+            extension
+                .extension_name_as_c_str()
+                .is_ok_and(|name| !HIDDEN.contains(&name))
+        });
         all.extend(ADDED);
         if list.is_null() {
             *count = all.len() as u32;
@@ -430,7 +426,7 @@ unsafe extern "system" fn create_device(
         for index in 0..info.enabled_extension_count as usize {
             let name = *info.pp_enabled_extension_names.add(index);
             let text = CStr::from_ptr(name);
-            if text != vk::EXT_PROVOKING_VERTEX_NAME && text != vk::EXT_DEPTH_CLIP_ENABLE_NAME {
+            if text != vk::EXT_DEPTH_CLIP_ENABLE_NAME {
                 names.push(name);
             }
         }
@@ -439,10 +435,6 @@ unsafe extern "system" fn create_device(
         let mut hidden = Vec::new();
         each(info.p_next.cast_mut(), |place| {
             let feature = match (*place).s_type {
-                vk::StructureType::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT => {
-                    let vertex = place.cast::<vk::PhysicalDeviceProvokingVertexFeaturesEXT<'_>>();
-                    &raw mut (*vertex).provoking_vertex_last
-                }
                 vk::StructureType::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
                     let clip = place.cast::<vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>>();
                     &raw mut (*clip).depth_clip_enable
@@ -457,6 +449,66 @@ unsafe extern "system" fn create_device(
         }
         result
     }
+}
+
+unsafe extern "system" fn create_shader(
+    device: vk::Device,
+    info: *const vk::ShaderModuleCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    shader: *mut vk::ShaderModule,
+) -> vk::Result {
+    let Some(create) = CREATE_SHADER.get() else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    // SAFETY: the caller passes a valid description. The copies live until the call is over.
+    unsafe {
+        let mut info = *info;
+        let code = std::slice::from_raw_parts(info.p_code, info.code_size / size_of::<u32>());
+        let code = with_dash_place(code);
+        if let Some(code) = &code {
+            info.p_code = code.as_ptr();
+        }
+        create(device, &info, allocator, shader)
+    }
+}
+
+/// What Mesa calls the position in a dash: a text of SPIR-V.
+const DASH: [u32; 3] = [
+    u32::from_le_bytes(*b"__st"),
+    u32::from_le_bytes(*b"ippl"),
+    u32::from_le_bytes(*b"e\0\0\0"),
+];
+
+/// The place for it. Mesa uses the first 32 for the values of programs.
+const DASH_PLACE: u32 = 40;
+
+/// Gives the position in a dash its fixed place, if the shader has one.
+fn with_dash_place(code: &[u32]) -> Option<Vec<u32>> {
+    const HEADER: usize = 5;
+    const NAME: u32 = 5;
+    const FUNCTION: u32 = 54;
+    const DECORATE: u32 = 71;
+    const LOCATION: u32 = 30;
+
+    let mut dash = None;
+    let mut at = HEADER;
+    while let Some(&first) = code.get(at) {
+        let length = (first >> 16) as usize;
+        let instruction = code.get(at..at + length)?;
+        match (first & 0xffff, instruction.get(1..)?) {
+            (NAME, [variable, name @ ..]) if *name == DASH => dash = Some(*variable),
+            (DECORATE, [variable, LOCATION, _]) if dash == Some(*variable) => {
+                let mut changed = code.to_vec();
+                changed[at + 3] = DASH_PLACE;
+                return Some(changed);
+            }
+            // Names and places come before the first function.
+            (FUNCTION, _) => return None,
+            _ => {}
+        }
+        at += length;
+    }
+    None
 }
 
 unsafe extern "system" fn create_pipelines(
@@ -578,6 +630,30 @@ mod tests {
             let other = substitute(format).unwrap();
             assert!(substitute(other).is_none());
         }
+    }
+
+    #[test]
+    fn gives_dashes_a_fixed_place() {
+        let name = |variable, text: [u32; 3]| [5 << 16 | 5, variable, text[0], text[1], text[2]];
+        let place = |variable, place| [4 << 16 | 71, variable, 30, place];
+        let other = [DASH[0], DASH[1], u32::from_le_bytes(*b"ed\0\0")];
+        let header = [0x0723_0203, 0x1_0600, 0, 9, 0];
+
+        let mut code = header.to_vec();
+        code.extend(name(7, other));
+        code.extend(name(8, DASH));
+        code.extend(place(7, 1));
+        let start = code.len();
+        code.extend(place(8, 2));
+        let changed = with_dash_place(&code).unwrap();
+        assert_eq!(changed[..start], code[..start]);
+        assert_eq!(changed[start..], place(8, DASH_PLACE));
+
+        assert!(with_dash_place(&code[..start]).is_none());
+        // Not a shader at all.
+        assert!(with_dash_place(&[]).is_none());
+        assert!(with_dash_place(&[0; 8]).is_none());
+        assert!(with_dash_place(&code[..code.len() - 1]).is_none());
     }
 
     #[test]

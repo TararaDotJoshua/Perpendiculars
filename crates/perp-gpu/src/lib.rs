@@ -2,7 +2,7 @@
 //!
 //! virglrenderer does the work. What guests want from OpenGL is drawn in this process, with ANGLE
 //! on Metal. Direct3D and Vulkan are drawn by its render server, a process of its own, with DXMT
-//! and MoltenVK on Metal.
+//! and MoltenVK on Metal. For Direct3D 12, vkd3d-proton turns it into Vulkan first.
 #![allow(unsafe_code)]
 
 mod cursor;
@@ -10,12 +10,16 @@ mod egl;
 mod ffi;
 mod memory;
 mod metal;
+mod readback;
 mod screen;
 
 pub use cursor::Cursor;
 pub use screen::{Part, Placement, Screen, native_window, refresh_rate};
 
-use ffi::{BlobArguments, Callbacks, Context, ContextParameters, Cuboid, TextureArguments, Virgl};
+use ffi::{
+    BlobArguments, Callbacks, Context, ContextParameters, Cuboid, TextureArguments, TextureInfo,
+    Virgl,
+};
 use memory::View;
 use metal::{Album, Source};
 use perp_devices::gpu::{
@@ -23,6 +27,7 @@ use perp_devices::gpu::{
     Transfer,
 };
 use perp_hv::Shares;
+use readback::Readback;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, OsString, c_char, c_int, c_void};
@@ -47,7 +52,7 @@ pub fn environment(folder: &Path) -> Vec<(&'static str, OsString)> {
     if !vulkan.exists() {
         vulkan = folder.join("vulkan/MoltenVK_icd.json");
     }
-    vec![
+    let mut variables: Vec<(&'static str, OsString)> = vec![
         (
             "RENDER_SERVER_EXEC_PATH",
             folder.join("virgl_render_server").into(),
@@ -57,9 +62,42 @@ pub fn environment(folder: &Path) -> Vec<(&'static str, OsString)> {
         ("NPT_BACKEND", "dxmt".into()),
         ("NPT_D3D11_LIBRARY_PATH", direct3d.into()),
         ("NPT_DXGI_LIBRARY_PATH", dxmt.clone().into()),
+    ];
+    let direct3d12 = folder.join("direct3d12");
+    if direct3d12.is_dir() {
+        variables.extend([
+            (
+                "NPT_D3D12_LIBRARY_PATH",
+                direct3d12.join("libvkd3d-proton-d3d12.dylib").into(),
+            ),
+            // Without `perp-vulkan`: that hides something that this needs.
+            (
+                "VKD3D_VULKAN_LIBRARY",
+                folder.join("MoltenVK.framework/MoltenVK").into(),
+            ),
+            // Otherwise it writes files into the current folder.
+            ("VKD3D_SHADER_CACHE_PATH", "0".into()),
+            (DIRECT3D_12, "1".into()),
+        ]);
+    } else {
         // It has no Direct3D 12, but otherwise they would look for one in many places.
-        ("NPT_D3D12_LIBRARY_PATH", dxmt.into()),
-    ]
+        variables.push(("NPT_D3D12_LIBRARY_PATH", dxmt.into()));
+    }
+    variables
+}
+
+/// Whether there is a library for Direct3D 12.
+const DIRECT3D_12: &str = "NPT_CAPSET_D3D12";
+
+/// What the renderer tells guests about Direct3D: a version, these bits, and more.
+fn offer_direct3d_12(capset: &mut [u32]) {
+    const DIRECT3D_12: u32 = 1 << 0;
+    /// Takes shaders in the newer of the two formats. Windows only gets Direct3D 12 with this.
+    const NEW_SHADERS: u32 = 1 << 6;
+    // The renderer thinks that DXMT does everything, and that has no Direct3D 12.
+    if let Some(bits) = capset.get_mut(1) {
+        *bits |= DIRECT3D_12 | NEW_SHADERS;
+    }
 }
 
 /// The renderer keeps everything in global variables, so there can only be one at a time.
@@ -181,6 +219,8 @@ pub struct VirglRenderer {
     /// Blobs that were on the screen.
     sources: HashMap<u32, Source>,
     album: Album,
+    /// Without it, the renderer has to do this.
+    readback: Option<Readback>,
     /// Must stay on its thread, because OpenGL's current context belongs to that.
     _thread: PhantomData<Cell<()>>,
 }
@@ -226,12 +266,14 @@ impl VirglRenderer {
             views: HashMap::new(),
             sources: HashMap::new(),
             album: Album::default(),
+            readback: None,
             _thread: PhantomData,
         };
         if code != 0 {
             // Dropping it cleans up, which is fine after a failure too.
             return Err(format!("the renderer did not start ({code})"));
         }
+        renderer.readback = Readback::new(&renderer.shared().display);
         // Two versions of OpenGL, Vulkan, and Direct3D.
         for id in [1, 2, 4, 7] {
             let (mut version, mut size) = (0, 0);
@@ -276,6 +318,18 @@ impl VirglRenderer {
         unsafe { &*self.shared }
     }
 
+    /// Fails if the renderer has to do it.
+    fn store_quickly(&mut self, id: u32, transfer: &Transfer) -> Option<()> {
+        let places = self.resources.get(&id)?;
+        let mut texture = TextureInfo::default();
+        // SAFETY: writes what it knows about the resource, and checks that there is one.
+        let code = unsafe { (self.virgl.texture_info)(id as c_int, &mut texture) };
+        // SAFETY: it lives as long as this does.
+        let display = unsafe { &(*self.shared).display };
+        let readback = self.readback.as_mut().filter(|_| code == 0)?;
+        readback.store(display, &texture, transfer, places)
+    }
+
     fn view(&mut self, id: u32) -> Result<&View, Refused> {
         if !self.views.contains_key(&id) {
             let view = self.export(id)?;
@@ -316,6 +370,9 @@ impl Renderer for VirglRenderer {
         let mut numbers = vec![0u32; capset.size.div_ceil(4) as usize];
         // SAFETY: there is room for as much as the renderer said it needs.
         unsafe { (self.virgl.fill_capset)(id, version, numbers.as_mut_ptr().cast()) };
+        if id == ffi::NEPTUNE_CAPSET && std::env::var_os(DIRECT3D_12).is_some() {
+            offer_direct3d_12(&mut numbers);
+        }
         let mut bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_ne_bytes()).collect();
         bytes.truncate(capset.size as usize);
         Ok(bytes)
@@ -452,6 +509,9 @@ impl Renderer for VirglRenderer {
     }
 
     fn store(&mut self, id: u32, context: u32, transfer: &Transfer) -> Result<(), Refused> {
+        if self.store_quickly(id, transfer).is_some() {
+            return Ok(());
+        }
         let mut part = Cuboid(transfer.start, transfer.size);
         // SAFETY: as in `load`.
         check(unsafe {
@@ -563,6 +623,9 @@ impl Renderer for VirglRenderer {
 impl Drop for VirglRenderer {
     fn drop(&mut self) {
         self.reset();
+        if let Some(readback) = self.readback.take() {
+            readback.close(&self.shared().display);
+        }
         // SAFETY: the cookie is the one from the start. Nothing calls back after the cleanup, so
         // the box is ours again.
         unsafe {

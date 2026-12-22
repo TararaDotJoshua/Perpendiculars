@@ -52,6 +52,11 @@ if [ -d "$graphics" ]; then
 		install_name_tool -id "@rpath/perp-$part.dylib" "$graphics/perp-$part.dylib" 2>/dev/null
 		sign "$graphics/perp-$part.dylib"
 	done
+	# scripts/build-graphics.sh makes these.
+	sign "$graphics/MoltenVK.framework"
+	for part in "$graphics"/direct3d12/*.dylib; do
+		[ -e "$part" ] && sign "$part"
+	done
 	printf '%s' '{"file_format_version":"1.0.0","ICD":{"library_path":"../perp-vulkan.dylib","api_version":"1.4.0","is_portability_driver":true}}' \
 		>"$graphics/vulkan/perp-vulkan.json"
 fi

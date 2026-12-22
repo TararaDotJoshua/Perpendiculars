@@ -1,5 +1,5 @@
-//! A disc for Windows with what it does not have itself: the driver for our graphics card, the agent
-//! for the shared clipboard, and a script that installs both, adds the Mac's files as a drive, and has
+//! A disc for Windows with what it does not have itself: the drivers for our graphics card, the agent
+//! for the shared clipboard, and a script that installs them, adds the Mac's files as a drive, and has
 //! Windows take the time from the Mac.
 
 use crate::agent;
@@ -85,6 +85,19 @@ rem Windows cannot use what it saved, and would lose everything that was open. F
 powercfg /hibernate off
 if errorlevel 1 (echo   That did not work.) else (echo   Done.)
 
+if not exist "%~dp0driver\mesadrv.dll" goto driver
+echo Adding OpenGL ...
+set from=%~dp0driver
+set failed=
+for %%f in (mesadrv mesadrv-arm64 mesadrv-x64) do copy /y "%from%\%%f.dll" "%WINDIR%\System32\%%f.dll" >nul 2>&1 || set failed=1
+set key=HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\MSOGL
+reg add "%key%" /v DLL /d mesadrv.dll /f >nul || set failed=1
+reg add "%key%" /v DriverVersion /t REG_DWORD /d 1 /f >nul
+reg add "%key%" /v Flags /t REG_DWORD /d 1 /f >nul
+reg add "%key%" /v Version /t REG_DWORD /d 2 /f >nul
+if defined failed (echo   That did not work. Close the programs that use OpenGL, and run this again.) else (echo   Done.)
+
+:driver
 if not exist "%~dp0driver\viogpu3d.inf" goto finish
 echo Installing the graphics driver ...
 for /d %%d in ("%WINDIR%\System32\DriverStore\FileRepository\viogpu3d.inf_*") do (
@@ -188,6 +201,7 @@ mod tests {
         let driver = folder.path().join("driver");
         fs::create_dir(&driver).unwrap();
         fs::write(driver.join("viogpu3d.inf"), "[Version]").unwrap();
+        fs::write(driver.join("mesadrv.dll"), "OpenGL").unwrap();
         let disc = folder.path().join("tools.iso");
         for _ in 0..2 {
             write_disc(&disc, Some(&driver), "s3cret", "agent5").unwrap();

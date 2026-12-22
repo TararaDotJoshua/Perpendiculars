@@ -55,6 +55,22 @@ pub struct BlobArguments {
     pub count: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct TextureInfo {
+    pub handle: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub flags: u32,
+    /// Its name in OpenGL.
+    pub texture: u32,
+    pub stride: u32,
+    pub fourcc: c_int,
+    pub fd: c_int,
+}
+
 /// First x, y and z, then the size in the same order.
 #[repr(C)]
 pub struct Cuboid(pub [u32; 3], pub [u32; 3]);
@@ -66,6 +82,9 @@ pub const ASYNC_FENCES: c_int = 1 << 8;
 pub const RENDER_SERVER: c_int = 1 << 9;
 pub const NATIVE_TEXTURES: c_int = 1 << 12;
 pub const NEPTUNE: c_int = 1 << 15;
+
+/// The number of what the renderer can do for Direct3D.
+pub const NEPTUNE_CAPSET: u32 = 7;
 
 pub const FD_SHM: u32 = 3;
 
@@ -159,6 +178,7 @@ library!(Virgl, c"@rpath/virglrenderer.1.framework/virglrenderer.1", {
         fn(u32, u32, c_int, u32, u32, *mut Cuboid, u64, *mut libc::iovec, c_uint) -> c_int;
     store = c"virgl_renderer_transfer_read_iov":
         fn(u32, u32, u32, u32, u32, *mut Cuboid, u64, *mut libc::iovec, c_int) -> c_int;
+    texture_info = c"virgl_renderer_resource_get_info": fn(c_int, *mut TextureInfo) -> c_int;
     map_info = c"virgl_renderer_resource_get_map_info": fn(u32, *mut u32) -> c_int;
     export = c"virgl_renderer_resource_export_blob": fn(u32, *mut u32, *mut c_int) -> c_int;
     fence = c"virgl_renderer_create_fence": fn(c_int, u32) -> c_int;
@@ -177,4 +197,18 @@ library!(Egl, c"@rpath/EGL.framework/EGL", {
     make_current = c"eglMakeCurrent":
         fn(*mut c_void, *mut c_void, *mut c_void, Context) -> c_uint;
     current_context = c"eglGetCurrentContext": fn() -> Context;
+});
+
+library!(Gles, c"@rpath/GLESv2.framework/GLESv2", {
+    error = c"glGetError": fn() -> c_uint;
+    new_frames = c"glGenFramebuffers": fn(c_int, *mut c_uint);
+    bind_frame = c"glBindFramebuffer": fn(c_uint, c_uint);
+    attach_texture = c"glFramebufferTexture2D": fn(c_uint, c_uint, c_uint, c_uint, c_int);
+    frame_status = c"glCheckFramebufferStatus": fn(c_uint) -> c_uint;
+    new_buffers = c"glGenBuffers": fn(c_int, *mut c_uint);
+    bind_buffer = c"glBindBuffer": fn(c_uint, c_uint);
+    size_buffer = c"glBufferData": fn(c_uint, isize, *const c_void, c_uint);
+    read_pixels = c"glReadPixels": fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void);
+    map_buffer = c"glMapBufferRange": fn(c_uint, isize, isize, c_uint) -> *mut c_void;
+    unmap_buffer = c"glUnmapBuffer": fn(c_uint) -> u8;
 });

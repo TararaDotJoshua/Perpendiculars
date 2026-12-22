@@ -33,6 +33,9 @@ Windows 11 Pro (26H2) with the tools from its disc.
 | Direct3D 11, objects drawn | 4.4 to 4.7 million a second | The same, with small objects and no changes in between |
 | Direct3D 11, with new values for each object | 0.9 to 1.1 million a second | The same |
 | Direct3D 11, sending data to the graphics card | 3.0 to 3.3 GB/s | The same |
+| OpenGL, a surface of a million triangles | 4.0 ms a picture | Another test program of ours, 1600 × 1000 pixels. It reads a pixel of each picture, to be sure that it is done. Arm and Intel programs are equally fast |
+| OpenGL, 128 lights out of a buffer for each pixel | 6.5 to 7.6 ms a picture | The same |
+| OpenGL, 3,000 small objects with a colour of their own | 6.5 to 7.0 ms a picture, and 7.6 to 8.1 ms in an Intel program | The same |
 | Key press to new picture in Notepad | 13 to 32 ms | Medians of 20 key presses, on two versions during development |
 | The same next to a heavy 3D program | 27 to 49 ms | A few key presses took longer than 0.4 s |
 | Small writes that must be safe | 1,280 a second | About 200 before the change that [the architecture](architecture.md) describes |

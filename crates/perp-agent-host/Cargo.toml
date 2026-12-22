@@ -1,0 +1,31 @@
+[package]
+name = "perp-agent-host"
+description = "The host's side of the agent in a guest, and the shared clipboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+objc2 = "0.6.5"
+perp-agent-proto.workspace = true
+serde_json.workspace = true
+
+[dependencies.objc2-app-kit]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSBitmapImageRep", "NSImageRep", "NSPasteboard", "NSPasteboardItem"]
+
+[dependencies.objc2-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSString", "NSURL"]
+
+[dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSDate", "NSObjCRuntime", "NSRunLoop"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

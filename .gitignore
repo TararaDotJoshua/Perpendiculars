@@ -1,0 +1,7 @@
+/target
+/dist
+/vm-images
+/.claude/
+.DS_Store
+*.log
+*.dmg

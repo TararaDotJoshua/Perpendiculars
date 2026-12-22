@@ -1,0 +1,18 @@
+name: Something does not work
+description: A program, a machine or the app does not do what it should
+body:
+  - type: input
+    id: mac
+    attributes: { label: Mac and macOS, placeholder: "MacBook Air M3, macOS 26.2" }
+    validations: { required: true }
+  - type: input
+    id: guest
+    attributes: { label: System in the machine, placeholder: "Windows 11 Pro 26H2" }
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: "What did you do, what did you expect, and what happened instead?" }
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes: { label: "engine.log, if it says something", description: "Read it first: it can contain names of files and programs.", render: text }

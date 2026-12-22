@@ -1,0 +1,24 @@
+[package]
+name = "perp-cli"
+description = "The perp command: controls VMs through the daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "perp"
+path = "src/main.rs"
+
+[dependencies]
+perp-agent-proto.workspace = true
+perp-config.workspace = true
+perp-proto.workspace = true
+clap.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

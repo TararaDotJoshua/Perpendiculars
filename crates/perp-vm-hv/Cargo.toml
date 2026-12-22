@@ -1,0 +1,58 @@
+[package]
+name = "perp-vm-hv"
+description = "Engine B: runs one VM on Hypervisor.framework with our own devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+acpi_tables.workspace = true
+clap.workspace = true
+objc2 = "0.6.5"
+perp-agent-host.workspace = true
+perp-agent-proto.workspace = true
+perp-config.workspace = true
+perp-devices.workspace = true
+perp-gpu.workspace = true
+perp-hv.workspace = true
+perp-net.workspace = true
+perp-proto.workspace = true
+perp-smb.workspace = true
+perp-sound.workspace = true
+png.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vm-fdt.workspace = true
+vm-memory.workspace = true
+winit.workspace = true
+
+[dependencies.objc2-app-kit]
+version = "0.3.2"
+default-features = false
+features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+]
+
+[dependencies.objc2-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSArray", "NSGeometry", "NSProcessInfo", "NSString", "NSTimeZone", "objc2-core-foundation"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

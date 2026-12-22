@@ -1,0 +1,17 @@
+[package]
+name = "perp-net"
+description = "Connects a guest's network adapter to the Mac's network with ordinary sockets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mio.workspace = true
+rustix = { workspace = true, features = ["net"] }
+smoltcp.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+repository = "https://github.com/TararaDotJoshua/Perpendiculars"
+publish = false
+
+[workspace.dependencies]
+cc = "1.2"
+libc = "0.2"
+perp-agent-host = { path = "crates/perp-agent-host" }
+perp-agent-proto = { path = "crates/perp-agent-proto" }
+perp-config = { path = "crates/perp-config" }
+perp-launcher = { path = "crates/perp-launcher" }
+perp-proto = { path = "crates/perp-proto" }
+perp-gpu = { path = "crates/perp-gpu" }
+perp-devices = { path = "crates/perp-devices" }
+perp-hv = { path = "crates/perp-hv" }
+
+acpi_tables = "0.2.1"
+clap = { version = "4.6", features = ["derive"] }
+rustix = { version = "1.1", features = ["process", "termios"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+mio = { version = "1", features = ["net", "os-poll"] }
+nix = { version = "0.32", default-features = false }
+perp-net = { path = "crates/perp-net" }
+perp-smb = { path = "crates/perp-smb" }
+perp-sound = { path = "crates/perp-sound" }
+png = "0.18.1"
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp"] }
+thiserror = "2"
+tokio = { version = "1.55", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+vm-fdt = "0.3"
+virtio-queue = "0.18"
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[workspace.lints.rust]
+# Only perp-direct3d, perp-gpu, perp-hv, perp-sound, perp-tpm, perp-vulkan and the Apple bindings in
+# perp-agent-host and perp-vm-apple may opt out of this.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.dev.package."*"]
+debug = false

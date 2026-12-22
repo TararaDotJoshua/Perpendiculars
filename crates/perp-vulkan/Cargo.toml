@@ -1,0 +1,20 @@
+[package]
+name = "perp-vulkan"
+description = "Stands between the render server and MoltenVK, and hides what does not work there"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+ash = { version = "0.38", default-features = false }
+libc.workspace = true
+
+[lints]
+workspace = true

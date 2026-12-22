@@ -1,0 +1,55 @@
+[package]
+name = "perp-gpu"
+description = "Draws what guests ask for in 3D, with virglrenderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+block2 = "0.6.2"
+libc.workspace = true
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-quartz-core = "0.3.2"
+perp-devices.workspace = true
+perp-hv.workspace = true
+raw-window-handle = "0.6.2"
+vm-memory.workspace = true
+
+[dependencies.objc2-app-kit]
+version = "0.3.2"
+default-features = false
+features = [
+    "std",
+    "NSBitmapImageRep",
+    "NSCursor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageRep",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+]
+
+[dependencies.objc2-core-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "CFCGTypes"]
+
+[dependencies.objc2-core-graphics]
+version = "0.3.2"
+default-features = false
+features = ["std", "CGColorSpace", "CGDirectDisplay"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

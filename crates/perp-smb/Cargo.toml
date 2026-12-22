@@ -1,0 +1,29 @@
+[package]
+name = "perp-smb"
+description = "Lets a guest use folders of the Mac as a network drive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes = "0.9.4"
+aes-gcm = "0.11.1"
+cmac = "0.8.0"
+hmac = "0.13.0"
+md-5 = "0.11.0"
+md4 = "0.11.0"
+nix = { workspace = true, features = ["event"] }
+rc4 = "0.2.0"
+rustix = { version = "1.1.7", features = ["event", "fs", "net", "process"] }
+sha2 = "0.11.3"
+subtle = "2.6.1"
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

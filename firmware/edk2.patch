@@ -1,0 +1,192 @@
+diff --git a/ArmVirtPkg/ArmVirt.dsc.inc b/ArmVirtPkg/ArmVirt.dsc.inc
+index 10bd15c..9cde4c0 100644
+--- a/ArmVirtPkg/ArmVirt.dsc.inc
++++ b/ArmVirtPkg/ArmVirt.dsc.inc
+@@ -525,7 +525,6 @@ DEFINE FD_SIZE_IN_MB    = 3
+   #
+   # Ramdisk support
+   #
+-  MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
+ 
+ !include OvmfPkg/Include/Dsc/ShellComponents.dsc.inc
+ 
+diff --git a/ArmVirtPkg/ArmVirtQemu.dsc b/ArmVirtPkg/ArmVirtQemu.dsc
+index 8efe121..d574616 100644
+--- a/ArmVirtPkg/ArmVirtQemu.dsc
++++ b/ArmVirtPkg/ArmVirtQemu.dsc
+@@ -245,6 +245,9 @@
+   gUefiOvmfPkgTokenSpaceGuid.PcdQemuSmbiosValidated|FALSE
+ 
+ !include OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc
++  # Perpendiculars: use the largest mode there is.
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution|0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution|0
+ 
+ !include NetworkPkg/NetworkDynamicPcds.dsc.inc
+ 
+@@ -412,7 +415,6 @@
+   # Video support
+   #
+   OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+-  OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+   OvmfPkg/PlatformDxe/Platform.inf
+ 
+ !include OvmfPkg/Include/Dsc/UsbComponents.dsc.inc
+diff --git a/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc b/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc
+index 53af9b2..427c1de 100644
+--- a/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc
++++ b/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc
+@@ -189,7 +189,6 @@ READ_LOCK_STATUS   = TRUE
+   # Video support
+   #
+   INF OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+-  INF OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+   INF OvmfPkg/PlatformDxe/Platform.inf
+ 
+   #
+@@ -225,4 +224,3 @@ READ_LOCK_STATUS   = TRUE
+   #
+   # Ramdisk support
+   #
+-  INF MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
+diff --git a/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.c b/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.c
+index 5b963ec..379937f 100644
+--- a/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.c
++++ b/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.c
+@@ -20,7 +20,7 @@
+ #include <Library/FdtLib.h>
+ 
+ // Number of Virtual Memory Map Descriptors
+-#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  (5)
++#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  (6)
+ 
+ /** A macro to trace the memory map.
+ **/
+@@ -294,6 +294,30 @@ ArmVirtGetMemoryMap (
+   LOG_MEM_MAP ("FwCfg");
+   Idx++;
+ 
++  // Map the TPM, if there is one. All its users expect that.
++  if (FeaturePcdGet (PcdTpm2SupportEnabled)) {
++    INT32         Node;
++    INT32         Len;
++    CONST UINT64  *Reg;
++
++    Reg  = NULL;
++    Len  = 0;
++    Node = FdtNodeOffsetByCompatible (DeviceTreeBase, -1, "tcg,tpm-tis-mmio");
++    if (Node >= 0) {
++      Reg = FdtGetProp (DeviceTreeBase, Node, "reg", &Len);
++    }
++
++    if ((Reg != NULL) && (Len == (2 * sizeof (UINT64)))) {
++      MappingBase                          = SwapBytes64 (ReadUnaligned64 ((VOID *)&Reg[0]));
++      VirtualMemoryTable[Idx].PhysicalBase = (MappingBase | DevMapBit);
++      VirtualMemoryTable[Idx].VirtualBase  = MappingBase;
++      VirtualMemoryTable[Idx].Length       = ALIGN_VALUE (SwapBytes64 (ReadUnaligned64 ((VOID *)&Reg[1])), EFI_PAGE_SIZE);
++      VirtualMemoryTable[Idx].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_DEVICE;
++      LOG_MEM_MAP ("TPM");
++      Idx++;
++    }
++  }
++
+   // End of Table
+   ZeroMem (&VirtualMemoryTable[Idx], sizeof (ARM_MEMORY_REGION_DESCRIPTOR));
+ 
+diff --git a/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.inf b/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.inf
+index 7ffc9df..b460d73 100644
+--- a/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.inf
++++ b/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoLib.inf
+@@ -47,5 +47,8 @@
+   gArmTokenSpaceGuid.PcdSystemMemorySize
+   gUefiOvmfPkgTokenSpaceGuid.PcdDeviceTreeInitialBaseAddress
+ 
++[FeaturePcd]
++  gArmVirtTokenSpaceGuid.PcdTpm2SupportEnabled
++
+ [FixedPcd]
+   gArmTokenSpaceGuid.PcdFvSize
+diff --git a/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoPeiLib.inf b/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoPeiLib.inf
+index 2a42440..9e63476 100644
+--- a/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoPeiLib.inf
++++ b/ArmVirtPkg/Library/QemuVirtMemInfoLib/QemuVirtMemInfoPeiLib.inf
+@@ -45,6 +45,9 @@
+ [Pcd]
+   gArmTokenSpaceGuid.PcdSystemMemorySize
+ 
++[FeaturePcd]
++  gArmVirtTokenSpaceGuid.PcdTpm2SupportEnabled
++
+ [FixedPcd]
+   gArmTokenSpaceGuid.PcdFdBaseAddress
+   gArmTokenSpaceGuid.PcdFvBaseAddress
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+index 5a1044f..4914c6b 100644
+--- a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+@@ -57,6 +57,12 @@ STATIC EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  mQemuRamfbModeInfo[] = {
+   }
+ };
+ 
++//
++// Perpendiculars: the largest mode is the size of the window that shows it.
++//
++#define RAMFB_LARGEST_MODE  2
++#define RAMFB_MAX_SIDE      8192
++
+ STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE  mQemuRamfbMode = {
+   ARRAY_SIZE (mQemuRamfbModeInfo),                // MaxMode
+   0,                                              // Mode
+@@ -227,6 +233,34 @@ QemuRamfbGraphicsOutputBlt (
+            );
+ }
+ 
++STATIC
++VOID
++ReadLargestMode (
++  VOID
++  )
++{
++  FIRMWARE_CONFIG_ITEM  Item;
++  UINTN                 Size;
++  UINT32                Resolution[2];
++
++  if (EFI_ERROR (QemuFwCfgFindFile ("opt/perpendiculars/resolution", &Item, &Size)) ||
++      (Size != sizeof (Resolution)))
++  {
++    return;
++  }
++
++  QemuFwCfgSelectItem (Item);
++  QemuFwCfgReadBytes (sizeof (Resolution), Resolution);
++  if ((Resolution[0] < 1024) || (Resolution[0] > RAMFB_MAX_SIDE) ||
++      (Resolution[1] < 768) || (Resolution[1] > RAMFB_MAX_SIDE))
++  {
++    return;
++  }
++
++  mQemuRamfbModeInfo[RAMFB_LARGEST_MODE].HorizontalResolution = Resolution[0];
++  mQemuRamfbModeInfo[RAMFB_LARGEST_MODE].VerticalResolution   = Resolution[1];
++}
++
+ STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  mQemuRamfbGraphicsOutput = {
+   QemuRamfbGraphicsOutputQueryMode,
+   QemuRamfbGraphicsOutputSetMode,
+@@ -272,6 +306,8 @@ InitializeQemuRamfb (
+     return EFI_PROTOCOL_ERROR;
+   }
+ 
++  ReadLargestMode ();
++
+   MaxFbSize = 0;
+   for (Index = 0; Index < ARRAY_SIZE (mQemuRamfbModeInfo); Index++) {
+     mQemuRamfbModeInfo[Index].PixelsPerScanLine =
+@@ -316,7 +352,7 @@ InitializeQemuRamfb (
+   //
+   // 800 x 600
+   //
+-  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, 1);
++  QemuRamfbGraphicsOutputSetMode (&mQemuRamfbGraphicsOutput, RAMFB_LARGEST_MODE);
+ 
+   //
+   // ramfb vendor devpath

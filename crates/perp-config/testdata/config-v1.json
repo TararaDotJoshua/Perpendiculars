@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "id": "0b0f3f0e-6f63-4d2c-9d0b-0c6f3a4c1f10",
+  "name": "Ubuntu",
+  "guest": { "os": "linux", "iso": "/Users/me/ubuntu-arm64.iso" },
+  "cpus": 4,
+  "memory_mib": 4096,
+  "disks": [{ "file": "disk0.img", "size_bytes": 68719476736 }],
+  "network": { "mode": "nat", "mac": "02:00:00:12:34:56" },
+  "display": { "width": 1280, "height": 800 }
+}

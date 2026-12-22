@@ -73,7 +73,9 @@ perp start win
 - Microphone, USB devices of the Mac, and printers
 - Suspending a machine to disk, and snapshots while it runs
 - Sound in Linux and macOS machines
-- Windows programs that use the full screen have not been tested, and neither have large CAD programs
+- Large CAD models open and look right, but turning them is choppy: Autodesk Fusion with an assembly of over 700 parts
+  draws about 13 pictures a second
+- Windows programs that use the full screen have not been tested
 
 ## How it works
 

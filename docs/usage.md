@@ -75,8 +75,9 @@ updates itself with the app. The rest needs "Set up" again.
   desktop runs on it and follows the window's size. The driver is UTM's `viogpu3d`, signed by Microsoft, so Secure Boot stays on.
 - **Direct3D 12** is new. Of vkd3d-proton's 599 tests, about 440 pass in Windows. Triangles, textures, compute and geometry
   shaders work. Tessellation of rectangles and lines, ray tracing, video formats, and some ways to copy between pictures and
-  buffers do not, and a program that uses them can crash. Direct3D 11 and 12 cannot share a picture yet, which
-  browsers need for WebGPU. Edge does not offer it by itself. WebGL works.
+  buffers do not, and a program that uses them can crash. Direct3D 12 cannot open a picture
+  that Direct3D 11 shares, because the signed Windows driver (0.6) does not support it. Browsers need that for
+  WebGPU, which Edge does not offer by itself. WebGL works.
 - **OpenGL**: "Set up" installs Mesa's Zink for all Arm and Intel programs. They get OpenGL 4.6 with geometry, tessellation and
   compute shaders. `MESA_GL_VERSION_OVERRIDE` in a program's environment changes the version. Not right yet:
   - What a program collects with transform feedback stays empty.

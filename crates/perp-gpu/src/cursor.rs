@@ -82,6 +82,11 @@ impl Cursor {
     pub fn set(&self, _: MainThreadMarker) {
         self.0.set();
     }
+
+    /// Whether it is the one that this program has set last. macOS may show another one.
+    pub fn is_set(&self, _: MainThreadMarker) -> bool {
+        NSCursor::currentCursor() == self.0
+    }
 }
 
 /// Red, green, blue and opacity, with the colours multiplied with the opacity.

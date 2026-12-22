@@ -17,6 +17,7 @@ namespace Perpendiculars
         const uint DesktopSwitch = 0x0020;
         const uint FirstObjectEvent = 0x8000, LastObjectEvent = 0x8018;
         const uint OutOfContext = 0, SkipOwnProcess = 2;
+        const uint MinimizeStart = 0x0016;
 
         delegate void WinEvent(IntPtr hook, uint kind, IntPtr window, int part, int child, uint thread, uint time);
         delegate bool EachWindow(IntPtr window, IntPtr more);
@@ -44,6 +45,8 @@ namespace Perpendiculars
         [DllImport("user32.dll")]
         static extern IntPtr GetWindow(IntPtr window, uint which);
         [DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr window, uint which);
+        [DllImport("user32.dll")]
         static extern bool GetWindowRect(IntPtr window, out Rect area);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
@@ -70,12 +73,44 @@ namespace Perpendiculars
         static extern bool ShowWindow(IntPtr window, int how);
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
         static extern bool SystemParametersInfo(uint what, uint more, ref Rect area, uint how);
+        [StructLayout(LayoutKind.Sequential)]
+        struct Animation
+        {
+            public int Size, Minimize;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+        static extern bool SystemParametersInfo(uint what, uint more, ref Animation how, uint tell);
         [DllImport("user32.dll")]
         static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint rights);
         [DllImport("user32.dll")]
         static extern bool CloseDesktop(IntPtr desktop);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetUserObjectInformationW")]
         static extern bool GetUserObjectInformation(IntPtr thing, int which, StringBuilder text, int bytes, out int needed);
+        [StructLayout(LayoutKind.Sequential)]
+        struct ThreadState
+        {
+            public int Size;
+            public uint Flags;
+            public IntPtr Active, Focus, Capture, MenuOwner, Moved, Caret;
+            public Rect CaretArea;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct CursorState
+        {
+            public int Size;
+            public uint Flags;
+            public IntPtr Shape;
+            public int X, Y;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "GetGUIThreadInfo")]
+        static extern bool GetThreadState(uint thread, ref ThreadState state);
+        [DllImport("user32.dll", EntryPoint = "GetCursorInfo")]
+        static extern bool GetCursorState(ref CursorState state);
+        [DllImport("user32.dll", EntryPoint = "LoadCursorW")]
+        static extern IntPtr LoadCursor(IntPtr module, IntPtr name);
         [DllImport("user32.dll")]
         static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")]
@@ -92,6 +127,11 @@ namespace Perpendiculars
         static extern void mouse_event(uint what, int x, int y, uint data, IntPtr extra);
         [DllImport("dwmapi.dll")]
         static extern int DwmFlush();
+        /// So that sleeping for a millisecond takes one, and not sixteen.
+        [DllImport("winmm.dll")]
+        static extern uint timeBeginPeriod(uint milliseconds);
+        [DllImport("winmm.dll")]
+        static extern uint timeEndPeriod(uint milliseconds);
 
         /// The connection for messages, if there is one.
         public volatile Link Link;
@@ -109,6 +149,15 @@ namespace Perpendiculars
         volatile bool isLocked;
         /// Where windows should be, if the host shows them among its own.
         Rect? room;
+        IntPtr moved;
+        /// A window that Windows is about to minimize, and since when.
+        IntPtr leaving;
+        readonly Stopwatch left = new Stopwatch();
+        /// The width and the height of every window that the host knows. Never changes, but there is
+        /// another one for each list.
+        volatile Dictionary<IntPtr, long> sizes = new Dictionary<IntPtr, long>();
+        readonly AutoResetEvent hurry = new AutoResetEvent(false);
+        bool isNow;
         readonly Newest news = new Newest();
         readonly Popups popups;
 
@@ -121,7 +170,15 @@ namespace Perpendiculars
             {
                 // Only windows themselves, not the pointer, scroll bars and the like.
                 bool isWindow = window != IntPtr.Zero && part == 0 && child == 0;
-                if (isWindow || kind == DesktopSwitch) LookSoon();
+                if (!isWindow && kind != DesktopSwitch) return;
+                if (kind == MinimizeStart)
+                {
+                    leaving = window;
+                    left.Restart();
+                }
+                bool isUrgent = !isSoon || IsUrgent(kind, window);
+                LookSoon();
+                if (isUrgent) LookNow();
             };
             SystemEvents.SessionSwitch += delegate(object sender, SessionSwitchEventArgs change)
             {
@@ -133,6 +190,7 @@ namespace Perpendiculars
             // Among other things, when somebody else changes the room for windows.
             SystemEvents.UserPreferenceChanged += delegate { LookSoon(); };
             new Thread(WaitForPictures) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+            new Thread(WatchClosely) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
             later.Tick += delegate { later.Stop(); if (hooks.Count > 0) Look(); };
         }
 
@@ -146,8 +204,12 @@ namespace Perpendiculars
                 this.room = null;
                 if (isWanted && room.Length == 4)
                     this.room = new Rect { Left = room[0], Top = room[1], Right = room[0] + room[2], Bottom = room[1] + room[3] };
-                if (hadRoom && !this.room.HasValue) ShowTaskbar();
-                if (this.room.HasValue) popups.Start();
+                if (hadRoom && !this.room.HasValue) LeaveRoom();
+                if (this.room.HasValue)
+                {
+                    popups.Start();
+                    SetAnimations(false);
+                }
                 foreach (IntPtr hook in hooks) UnhookWinEvent(hook);
                 hooks.Clear();
                 if (!isWanted) return;
@@ -164,8 +226,92 @@ namespace Perpendiculars
             happened.Set();
         }
 
-        /// Whatever happens shows in Windows' next picture. The host should hear of both at the same
-        /// time, so that the edges of its windows move together with what is in them.
+        /// Whether a window comes, goes, becomes another size, or is about to be moved. The host has to
+        /// know that before Windows shows it. Otherwise it would show the desktop where the window has
+        /// just been.
+        bool IsUrgent(uint kind, IntPtr window)
+        {
+            const uint MoveStart = 0x000A, MinimizeEnd = 0x0017, Destroy = 0x8001, Show = 0x8002, Hide = 0x8003;
+            const uint Cloaked = 0x8017, Uncloaked = 0x8018, Root = 2;
+            switch (kind)
+            {
+                case MoveStart:
+                case MinimizeStart:
+                case MinimizeEnd:
+                    return true;
+                case Show:
+                case Uncloaked:
+                    return GetAncestor(window, Root) == window;
+                case Destroy:
+                case Hide:
+                case Cloaked:
+                    return sizes.ContainsKey(window);
+                default:
+                    // Some say so much later that they have been minimized. But then they have
+                    // another size already.
+                    long size;
+                    return sizes.TryGetValue(window, out size) && IsOther(window, size);
+            }
+        }
+
+        static bool IsOther(IntPtr window, long size)
+        {
+            Rect area;
+            return GetWindowRect(window, out area) && SizeOf(area) != size;
+        }
+
+        static long SizeOf(Rect area)
+        {
+            return (long)(area.Right - area.Left) << 32 | (uint)(area.Bottom - area.Top);
+        }
+
+        /// After everything else that has happened by now.
+        void LookNow()
+        {
+            if (isNow) return;
+            isNow = true;
+            BeginInvoke((Action)delegate
+            {
+                isNow = false;
+                if (hooks.Count > 0) Look();
+            });
+        }
+
+        /// Something is about to happen to a window, maybe.
+        public void Hurry()
+        {
+            if (room.HasValue) hurry.Set();
+        }
+
+        /// Windows says that a window has another size only after its program has drawn it like that.
+        /// By then, everybody can see it. So for a moment, this looks all the time.
+        void WatchClosely()
+        {
+            const int Moment = 400;
+            while (true)
+            {
+                hurry.WaitOne();
+                timeBeginPeriod(1);
+                Dictionary<IntPtr, long> told = null;
+                for (var since = Stopwatch.StartNew(); since.ElapsedMilliseconds < Moment; Thread.Sleep(1))
+                {
+                    if (hurry.WaitOne(0)) since.Restart();
+                    Dictionary<IntPtr, long> known = sizes;
+                    if (known == told) continue;
+                    foreach (KeyValuePair<IntPtr, long> one in known)
+                    {
+                        if (!IsOther(one.Key, one.Value)) continue;
+                        told = known;
+                        BeginInvoke((Action)LookNow);
+                        break;
+                    }
+                }
+                timeEndPeriod(1);
+            }
+        }
+
+        /// Whatever happens shows in Windows' next picture, so once for each of them is enough. The
+        /// host waits until it has the picture.
         void WaitForPictures()
         {
             while (true)
@@ -187,6 +333,7 @@ namespace Perpendiculars
         {
             const uint SystemCommand = 0x112, Close = 0xF060, MouseMove = 1;
             const int Maximize = 3, Minimize = 6, Restore = 9;
+            Hurry();
             BeginInvoke((Action)delegate
             {
                 var window = new IntPtr(order.Number("id"));
@@ -289,8 +436,27 @@ namespace Perpendiculars
             return list;
         }
 
+        /// Whether windows fly to where they go when they are maximized, for example. The host has
+        /// animations of its own, and both at once never fit together. Nothing of this is saved, so
+        /// it is over when the user signs out at the latest.
+        static void SetAnimations(bool isOn)
+        {
+            const uint SetAnimation = 0x49, TellNobody = 0;
+            const string Key = @"HKEY_CURRENT_USER\Control Panel\Desktop\WindowMetrics";
+            // What the user wants, unless they never said.
+            bool isWanted = isOn && (Registry.GetValue(Key, "MinAnimate", null) as string) != "0";
+            var how = new Animation { Size = Marshal.SizeOf(typeof(Animation)), Minimize = isWanted ? 1 : 0 };
+            SystemParametersInfo(SetAnimation, (uint)how.Size, ref how, TellNobody);
+        }
+
         /// As it is without us.
-        public static void ShowTaskbar()
+        public static void LeaveRoom()
+        {
+            SetAnimations(true);
+            ShowTaskbar();
+        }
+
+        static void ShowTaskbar()
         {
             const uint SetWorkArea = 0x2F, TellEveryone = 2;
             IntPtr taskbar = Taskbar;
@@ -323,22 +489,45 @@ namespace Perpendiculars
             return !isKnown || name.ToString() != "Default";
         }
 
+        /// The window that the user moves right now, without changing its size.
+        static IntPtr Moved()
+        {
+            const uint InMoveOrSize = 2;
+            const int FirstSizeCursor = 32642, LastSizeCursor = 32645;
+            var state = new ThreadState { Size = Marshal.SizeOf(typeof(ThreadState)) };
+            // 0 stands for the thread of the active window.
+            if (!GetThreadState(0, ref state) || (state.Flags & InMoveOrSize) == 0) return IntPtr.Zero;
+            // Windows says the same for both. Only the pointer looks different.
+            var cursor = new CursorState { Size = Marshal.SizeOf(typeof(CursorState)) };
+            if (!GetCursorState(ref cursor)) return IntPtr.Zero;
+            for (int name = FirstSizeCursor; name <= LastSizeCursor; name++)
+                if (cursor.Shape == LoadCursor(IntPtr.Zero, new IntPtr(name))) return IntPtr.Zero;
+            return state.Moved;
+        }
+
         void Look()
         {
             bool isCovered = IsCovered();
+            moved = Moved();
             if (room.HasValue && !isCovered) MakeRoom();
             var all = new List<Message>();
             var alive = new HashSet<uint>();
+            const int Enough = 500;
+            // Something may have stopped it.
+            if (leaving != IntPtr.Zero && (IsIconic(leaving) || left.ElapsedMilliseconds > Enough)) leaving = IntPtr.Zero;
+            if (leaving != IntPtr.Zero) later.Start();
+            var known = new Dictionary<IntPtr, long>();
             EnumWindows(delegate(IntPtr window, IntPtr more)
             {
                 try
                 {
-                    Message entry = Describe(window, alive);
+                    Message entry = Describe(window, alive, known);
                     if (entry != null) all.Add(entry);
                 }
                 catch (Exception error) { Log.Write("window: " + error.Message); }
                 return true;
             }, IntPtr.Zero);
+            sizes = known;
             foreach (uint process in new List<uint>(programs.Keys))
                 if (!alive.Contains(process)) programs.Remove(process);
             var message = new Message();
@@ -370,7 +559,7 @@ namespace Perpendiculars
         }
 
         /// Nothing for what the user cannot see, and for the desktop itself.
-        Message Describe(IntPtr window, HashSet<uint> alive)
+        Message Describe(IntPtr window, HashSet<uint> alive, Dictionary<IntPtr, long> known)
         {
             const uint Cloaked = 14, BorderThickness = 37, Owner = 4;
             const string Menu = "#32768";
@@ -390,10 +579,17 @@ namespace Perpendiculars
                 case "Shell_TrayWnd":
                 case "Shell_SecondaryTrayWnd":
                     return null;
+                // Windows draws the bar for the edges of the screen into one of these while the user
+                // moves a window, and the list of Alt+Tab. They are much larger than what is in them,
+                // so the rest would show the desktop on top of the Mac's windows.
+                case "XamlExplorerHostIslandWindow":
+                    if (room.HasValue) return null;
+                    break;
             }
-            bool isMinimized = IsIconic(window);
+            bool isMinimized = IsIconic(window) || window == leaving;
             Rect area, real;
             GetWindowRect(window, out real);
+            known[window] = SizeOf(real);
             if (!Frame(window, out area)) area = real;
             bool isPopup = room.HasValue && kind == Popups.Kind;
             if (isPopup)
@@ -442,6 +638,7 @@ namespace Perpendiculars
             entry["minimized"] = isMinimized;
             entry["maximized"] = IsZoomed(window);
             entry["active"] = window == GetForegroundWindow();
+            entry["moving"] = window == moved;
             // Menus, tooltips and the like come and go with another window.
             entry["popup"] = (style & Caption) != Caption && (style & SizeFrame) == 0
                 || (moreStyle & (ToolWindow | NoActivate)) != 0;

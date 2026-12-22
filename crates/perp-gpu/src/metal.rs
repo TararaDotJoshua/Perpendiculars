@@ -10,6 +10,7 @@ use objc2_metal::{
     MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use perp_devices::gpu::{Frame, Plane, Refused};
+use std::any::Any;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -66,6 +67,158 @@ impl Metal {
             .newTextureWithDescriptor(&descriptor)
             .map(Texture)
     }
+}
+
+/// How much of each area is different in two pictures, from 0 to 1. Looks at a few points only, and
+/// colours that are `close` count as the same. The areas are left, top, right and bottom. Nothing if
+/// the pictures cannot be compared there.
+pub fn differences(
+    one: &dyn Frame,
+    other: &dyn Frame,
+    areas: &[[i32; 4]],
+    close: u8,
+) -> Vec<Option<f64>> {
+    const PIXEL: usize = 4;
+    let nothing = || vec![None; areas.len()];
+    let [one, other] = [one, other].map(|frame| {
+        let frame: &dyn Any = frame;
+        frame.downcast_ref::<Shot>()
+    });
+    let (Some(one), Some(other)) = (one, other) else {
+        return nothing();
+    };
+    let size = one.texture.size();
+    if other.texture.size() != size {
+        return nothing();
+    }
+    let points: Vec<Vec<(usize, usize)>> = areas.iter().map(|area| points(*area, size)).collect();
+    let count: usize = points.iter().map(Vec::len).sum();
+    let Some(metal) = Metal::get().ok().filter(|_| count > 0) else {
+        return nothing();
+    };
+    let len = count * 2 * PIXEL;
+    let options = MTLResourceOptions::StorageModeShared;
+    let compared = autoreleasepool(|_| {
+        let target = metal.device.newBufferWithLength_options(len, options)?;
+        let commands = metal.queue.commandBuffer()?;
+        let copy = commands.blitCommandEncoder()?;
+        let size = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        for (number, (x, y)) in points.iter().flatten().enumerate() {
+            for (second, shot) in [one, other].into_iter().enumerate() {
+                let start = (number * 2 + second) * PIXEL;
+                // SAFETY: the point is in both pictures, and the buffer has room for all of them.
+                // The commands keep everything.
+                unsafe {
+                    copy.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                        &shot.texture.0,
+                        0,
+                        0,
+                        MTLOrigin { x: *x, y: *y, z: 0 },
+                        size,
+                        &target,
+                        start,
+                        PIXEL,
+                        PIXEL,
+                    );
+                }
+            }
+        }
+        copy.endEncoding();
+        commands.commit();
+        commands.waitUntilCompleted();
+        // SAFETY: the buffer is that long, and the graphics card is done with it.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(target.contents().as_ptr().cast::<u8>(), len) };
+        let mut pairs = bytes.as_chunks::<{ PIXEL * 2 }>().0;
+        let is_other = |pair: &&[u8; PIXEL * 2]| {
+            // The last byte of a pixel means nothing.
+            (0..PIXEL - 1).any(|part| pair[part].abs_diff(pair[part + PIXEL]) > close)
+        };
+        let parts = points.iter().map(|points| {
+            let (these, rest) = pairs.split_at(points.len());
+            pairs = rest;
+            let count = these.iter().filter(is_other).count();
+            (!these.is_empty()).then(|| count as f64 / these.len() as f64)
+        });
+        Some(parts.collect())
+    });
+    compared.unwrap_or_else(nothing)
+}
+
+/// Some points all over an area of a picture with this width and height.
+fn points(area: [i32; 4], (width, height): (u32, u32)) -> Vec<(usize, usize)> {
+    /// Along each side.
+    const MOST: i64 = 12;
+    /// No closer than this, or they say the same.
+    const APART: i64 = 4;
+    let along = |start: i32, end: i32, size: u32| {
+        let length = i64::from(end) - i64::from(start);
+        let count = (length / APART).clamp(1, MOST);
+        (0..count)
+            .map(move |step| i64::from(start) + length * (step * 2 + 1) / (count * 2))
+            .filter_map(move |at| usize::try_from(at).ok().filter(|at| *at < size as usize))
+    };
+    along(area[1], area[3], height)
+        .flat_map(|y| along(area[0], area[2], width).map(move |x| (x, y)))
+        .collect()
+}
+
+/// Copies parts of a texture to another one with the same kind of pixels. They are given as left,
+/// top, right and bottom in the first one, and `start` is what goes to the corner of the second.
+pub fn copy(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    from: &Texture,
+    to: &Texture,
+    start: (i32, i32),
+    parts: &[[i32; 4]],
+) -> Option<()> {
+    let copy = commands.blitCommandEncoder()?;
+    let (width, height) = from.size();
+    let (across, down) = to.size();
+    // Metal does not check any of this.
+    let inside = [
+        start.0.max(0),
+        start.1.max(0),
+        start.0.saturating_add_unsigned(across).min(width as i32),
+        start.1.saturating_add_unsigned(down).min(height as i32),
+    ];
+    for part in parts {
+        let [left, top] = [part[0].max(inside[0]), part[1].max(inside[1])];
+        let [right, bottom] = [part[2].min(inside[2]), part[3].min(inside[3])];
+        if left >= right || top >= bottom {
+            continue;
+        }
+        let at = |x: i32, y: i32| MTLOrigin {
+            x: x as usize,
+            y: y as usize,
+            z: 0,
+        };
+        let size = MTLSize {
+            width: (right - left) as usize,
+            height: (bottom - top) as usize,
+            depth: 1,
+        };
+        // SAFETY: the part is inside of both textures, and the commands keep them.
+        unsafe {
+            copy.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &from.0,
+                0,
+                0,
+                at(left, top),
+                size,
+                &to.0,
+                0,
+                0,
+                at(left - start.0, top - start.1),
+            );
+        }
+    }
+    copy.endEncoding();
+    Some(())
 }
 
 /// A flat picture with four bytes for each pixel.
@@ -294,6 +447,37 @@ mod tests {
         // SAFETY: nobody else has the file.
         let view = unsafe { View::new(File::into_raw_fd(file)) }.unwrap();
         Source::new(view).unwrap()
+    }
+
+    #[test]
+    fn compares_pictures() {
+        let source = source(64 * 40);
+        let album = Album::default();
+        let capture = |offset: u64| {
+            let plane = Plane {
+                offset: offset * 4,
+                stride: 64 * 4,
+                width: 32,
+                height: 24,
+                is_red_first: false,
+            };
+            album.capture(&source, &plane).unwrap()
+        };
+        let (one, same, other) = (capture(0), capture(0), capture(32));
+        let whole = [0, 0, 32, 24];
+        assert_eq!(differences(&*one, &*same, &[whole], 6), [Some(0.0)]);
+        assert_eq!(differences(&*one, &*other, &[whole], 6), [Some(1.0)]);
+        // Only what is inside counts.
+        let areas = [whole, [40, 0, 60, 24], [24, 0, 84, 4]];
+        assert_eq!(
+            differences(&*one, &*other, &areas, 6),
+            [Some(1.0), None, Some(1.0)]
+        );
+        assert_eq!(
+            differences(&*one, &*other, &[[-32, 0, 32, 24]], 6),
+            [Some(1.0)]
+        );
+        assert_eq!(differences(&*one, &*other, &[[40, 0, 60, 24]], 6), [None]);
     }
 
     #[test]

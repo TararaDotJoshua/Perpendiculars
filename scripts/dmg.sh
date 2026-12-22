@@ -1,12 +1,12 @@
 #!/bin/bash
 # Builds the app and puts it on a disk image for others: dist/Perpendiculars-VERSION.dmg
 #
-# Needs target/firmware, target/graphics and target/guest-driver, as scripts/app.sh does. Replaces
-# dist/Perpendiculars.app. The app is not notarized, and so macOS asks before it opens it. Without
-# PERP_SIGN_IDENTITY, nothing in it tells who built it.
+# Needs target/firmware, target/graphics and target/guest-driver, complete with what
+# scripts/build-graphics.sh makes. Replaces dist/Perpendiculars.app. The app is not notarized, and so
+# macOS asks before it opens it. Without PERP_SIGN_IDENTITY, nothing in it tells who built it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-for part in firmware/code.fd graphics guest-driver; do
+for part in firmware/code.fd graphics/direct3d12 guest-driver/viogpu3d.inf guest-driver/mesadrv.dll; do
 	[ -e "target/$part" ] || { echo "target/$part is missing. See docs/building.md" >&2; exit 1; }
 done
 version=$(plutil -extract CFBundleShortVersionString raw app/Info.plist)

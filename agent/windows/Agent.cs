@@ -126,7 +126,7 @@ namespace Perpendiculars
             Log.Write("crashed: " + error);
             try { File.Copy(Path.Combine(folder, "agent.log"), Path.Combine(folder, "crash.log"), true); }
             catch (IOException) { }
-            Windows.ShowTaskbar();
+            Windows.LeaveRoom();
             var self = Process.GetCurrentProcess();
             // Not over and over again.
             if (DateTime.Now - self.StartTime > TimeSpan.FromSeconds(30)) Process.Start(program, "replace " + self.Id);
@@ -201,6 +201,7 @@ namespace Perpendiculars
                         case "watch": windows.Watch(Convert.ToBoolean(message["windows"]), message.Numbers("room")); break;
                         case "screen": pointer.Watch(Convert.ToBoolean(message["watched"])); break;
                         case "window": windows.Order(message); break;
+                        case "hurry": windows.Hurry(); break;
                         case "apps": Apps.List(message); break;
                         case "open": Apps.Open(message); break;
                         case "run": Runner.Start(message); break;

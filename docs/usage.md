@@ -97,7 +97,9 @@ updates itself with the app. The rest needs "Set up" again.
   still.
 - **Separate windows**: Windows' desktop and taskbar are hidden, and each window is one of the Mac's. The
   machine's own window comes back for the lock screen and for questions that need an administrator. A
-  covered window has no picture of its hidden part, which Mission Control shows.
+  covered window has no picture of its hidden part, which Mission Control shows. The Mac animates how
+  windows open, zoom and go into the Dock, and Windows' own animations for that are off meanwhile. Alt+Tab
+  switches between windows without showing their list.
 - **Keyboard**: the left Command key is Control in Windows, so Command-C copies there too. The right one is
   the Windows key. `perp set NAME --mac-shortcuts off` makes both the Windows key.
 - **Sudden loss of power**: what Windows wrote in the last second may be missing then. What is there is in the

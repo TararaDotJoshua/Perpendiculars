@@ -1,6 +1,6 @@
 //! Draws a machine's picture into a window.
 
-use crate::metal::{Metal, Shot, Texture};
+use crate::metal::{Metal, Shot, Texture, copy};
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -14,11 +14,11 @@ use objc2_metal::{
     MTLBlendFactor, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
     MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLSize,
-    MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLRenderPipelineState, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState,
+    MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
 };
 use objc2_quartz_core::{CAAction, CAAutoresizingMask, CAMetalDrawable, CAMetalLayer};
-use perp_devices::gpu::{Look, Pointer};
+use perp_devices::gpu::{Frame, Look, Pointer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::any::Any;
 use std::ffi::c_void;
@@ -96,6 +96,39 @@ pub struct Part {
     pub radius: f32,
 }
 
+/// What there was to see of a window so far, while others may cover it in the guest's picture.
+struct Kept {
+    texture: Texture,
+    /// Left, top, right and bottom of what has been in the picture at all, in pixels of the guest
+    /// from the window's corner.
+    seen: [i32; 4],
+}
+
+/// What is left of an area without all the others. Each is left, top, right and bottom.
+fn without(area: [i32; 4], others: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    let mut rest = vec![area];
+    for other in others {
+        rest = rest
+            .into_iter()
+            .flat_map(|[left, top, right, bottom]| {
+                let [from, to] = [other[0].clamp(left, right), other[2].clamp(left, right)];
+                let [above, below] = [other[1].clamp(top, bottom), other[3].clamp(top, bottom)];
+                if from >= to || above >= below {
+                    return vec![[left, top, right, bottom]];
+                }
+                vec![
+                    [left, top, right, above],
+                    [left, above, from, below],
+                    [to, above, right, below],
+                    [left, below, right, bottom],
+                ]
+            })
+            .filter(|[left, top, right, bottom]| left < right && top < bottom)
+            .collect();
+    }
+    rest
+}
+
 /// So little that nobody sees it, but enough for macOS to send the pointer there: programs that
 /// draw nothing somewhere do not get it.
 const HARDLY: f32 = 0.004;
@@ -150,6 +183,7 @@ pub struct Screen {
     /// The picture and the pointer, if they came from ordinary memory, and their versions.
     picture: Option<(Texture, u64)>,
     pointer: Option<(Texture, u64)>,
+    kept: Option<Kept>,
 }
 
 // SAFETY: a Metal layer may be drawn to from any thread. Only the parts that belong to the window are
@@ -225,6 +259,7 @@ impl Screen {
             layer,
             picture: None,
             pointer: None,
+            kept: None,
         })
     }
 
@@ -245,6 +280,92 @@ impl Screen {
     /// Lets what is behind the window show through where [`Part`] leaves room.
     pub fn set_transparent(&self, _: MainThreadMarker) {
         self.layer.setOpaque(false);
+    }
+
+    /// Remembers what the picture has of this window outside of `covers`, which other windows hide
+    /// there: left, top, right and bottom of each. From then on, `draw_part` shows that instead of
+    /// the picture, until `forget`. On the Mac, the windows may already be elsewhere. What they hide
+    /// from the start may still be in the picture from `before`.
+    pub fn keep(
+        &mut self,
+        look: &Look,
+        before: Option<&dyn Frame>,
+        part: &Part,
+        covers: &[[i32; 4]],
+    ) -> bool {
+        autoreleasepool(|_| self.keep_part(look, before, part, covers).is_some())
+    }
+
+    /// Says whether there was anything to forget.
+    pub fn forget(&mut self) -> bool {
+        self.kept.take().is_some()
+    }
+
+    fn keep_part(
+        &mut self,
+        look: &Look,
+        before: Option<&dyn Frame>,
+        part: &Part,
+        covers: &[[i32; 4]],
+    ) -> Option<()> {
+        let picture = self.picture(look)?;
+        let side = |pixels: u32| (f64::from(pixels) / part.scale).round() as u32;
+        let size = (side(part.window.0), side(part.window.1));
+        let format = picture.0.pixelFormat();
+        let is_new = self.kept.as_ref().is_none_or(|kept| {
+            kept.texture.size() != size || kept.texture.0.pixelFormat() != format
+        });
+        let (left, top) = part.start;
+        let (width, height) = (size.0 as i32, size.1 as i32);
+        // What of the window is on the guest's screen.
+        let visible = [
+            left.max(0),
+            top.max(0),
+            left.saturating_add(width).min(picture.size().0 as i32),
+            top.saturating_add(height).min(picture.size().1 as i32),
+        ];
+        let seen = [
+            visible[0] - left,
+            visible[1] - top,
+            visible[2] - left,
+            visible[3] - top,
+        ];
+        let is_there = visible[0] < visible[2] && visible[1] < visible[3];
+        if is_new {
+            let texture = self.metal.texture(format, size, MTLStorageMode::Private)?;
+            let seen = if is_there { seen } else { [0; 4] };
+            self.kept = Some(Kept { texture, seen });
+        }
+        let kept = self.kept.as_mut()?;
+        if !is_there {
+            return Some(());
+        }
+        let commands = self.metal.queue.commandBuffer()?;
+        if is_new {
+            let before = before.and_then(|frame| {
+                let frame: &dyn Any = frame;
+                let old = &frame.downcast_ref::<Shot>()?.texture;
+                let is_same = old.size() == picture.size() && old.0.pixelFormat() == format;
+                is_same.then_some(old)
+            });
+            // Even what covers it is better than nothing.
+            let old = before.unwrap_or(&picture);
+            copy(&commands, old, &kept.texture, part.start, &[visible])?;
+        }
+        let parts = without(visible, covers);
+        copy(&commands, &picture, &kept.texture, part.start, &parts)?;
+        commands.commit();
+        kept.seen = if kept.seen[0] >= kept.seen[2] {
+            seen
+        } else {
+            [
+                kept.seen[0].min(seen[0]),
+                kept.seen[1].min(seen[1]),
+                kept.seen[2].max(seen[2]),
+                kept.seen[3].max(seen[3]),
+            ]
+        };
+        Some(())
     }
 
     /// Like [`draw`](Self::draw), but only a part of the picture, and never the pointer.
@@ -274,9 +395,28 @@ impl Screen {
         look: &Look,
         part: &Part,
     ) -> Option<()> {
-        let texture = self.picture(look)?;
+        let kept = self
+            .kept
+            .as_ref()
+            .map(|kept| (kept.texture.clone(), kept.seen));
+        let (texture, start, seen) = match kept {
+            Some((texture, seen)) => (texture, (0, 0), Some(seen)),
+            None => (self.picture(look)?, part.start, None),
+        };
         let commands = self.metal.queue.commandBuffer()?;
         let encoder = commands.renderCommandEncoderWithDescriptor(&pass_to(drawable, 0.0))?;
+        if let Some(seen) = seen {
+            let side = |pixels: i32, most: u32| {
+                ((f64::from(pixels) * part.scale).round().max(0.0) as usize).min(most as usize)
+            };
+            let (x, y) = (side(seen[0], part.window.0), side(seen[1], part.window.1));
+            encoder.setScissorRect(MTLScissorRect {
+                x,
+                y,
+                width: side(seen[2], part.window.0).saturating_sub(x),
+                height: side(seen[3], part.window.1).saturating_sub(y),
+            });
+        }
         let sampler = if part.scale.fract() == 0.0 {
             &self.sharp
         } else {
@@ -301,10 +441,10 @@ impl Screen {
         let place = Placement {
             window: part.window,
             scale: part.scale,
-            left: -f64::from(part.start.0) * part.scale,
-            top: -f64::from(part.start.1) * part.scale,
+            left: -f64::from(start.0) * part.scale,
+            top: -f64::from(start.1) * part.scale,
         };
-        put(&encoder, &texture, &place, [0.0, 0.0], look.size());
+        put(&encoder, &texture, &place, [0.0, 0.0], texture.size());
         encoder.endEncoding();
         commands.presentDrawable(ProtocolObject::from_ref(drawable));
         commands.commit();
@@ -502,6 +642,27 @@ mod tests {
             corners(&place, [-25.0, 25.0], (50, 25)),
             [-1.0, 0.0, 0.0, -1.0]
         );
+    }
+
+    #[test]
+    fn areas_are_what_the_others_leave() {
+        let area = [0, 0, 100, 50];
+        assert_eq!(without(area, &[]), [area]);
+        assert_eq!(
+            without(area, &[[100, 0, 200, 50], [20, 20, 20, 30]]),
+            [area]
+        );
+        assert!(without(area, &[[-5, -5, 60, 80], [60, 0, 100, 50]]).is_empty());
+        assert_eq!(
+            without(area, &[[10, 20, 30, 40]]),
+            [
+                [0, 0, 100, 20],
+                [0, 20, 10, 40],
+                [30, 20, 100, 40],
+                [0, 40, 100, 50]
+            ]
+        );
+        assert_eq!(without(area, &[[-10, -10, 40, 90]]), [[40, 0, 100, 50]]);
     }
 
     #[test]

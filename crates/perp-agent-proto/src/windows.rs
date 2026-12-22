@@ -31,6 +31,8 @@ pub struct Window {
     pub maximized: bool,
     /// Whether it gets what is typed.
     pub active: bool,
+    /// The user has taken hold of it, and it follows the pointer without changing its size.
+    pub moving: bool,
     /// A menu, a tooltip or the like, which comes and goes with another window.
     pub popup: bool,
     /// The pointer goes to what is behind it.
@@ -49,6 +51,7 @@ impl fmt::Display for Window {
         write!(f, "{}: {width}x{height} at {left} {top}", self.id)?;
         let is = [
             (self.active, "active"),
+            (self.moving, "moving"),
             (self.minimized, "minimized"),
             (self.maximized, "maximized"),
             (self.popup, "popup"),
@@ -158,6 +161,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(stop).unwrap(),
             json!({"message": "watch", "windows": false})
+        );
+        assert_eq!(
+            serde_json::to_value(ToGuest::Hurry).unwrap(),
+            json!({"message": "hurry"})
         );
         let order = Order::Place { area };
         assert_eq!(

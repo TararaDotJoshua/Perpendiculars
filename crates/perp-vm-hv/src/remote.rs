@@ -92,7 +92,7 @@ fn run(line: &str, front: &Front, window: &Control) -> Result<()> {
             let &[left, top, right, bottom] = &numbers[..] else {
                 return Err("expected four numbers".into());
             };
-            drag(front, (left, top), (right, bottom))
+            drag(front, window, (left, top), (right, bottom))
         }
         // Draws what the Mac should show as the pointer into a file.
         "pointer" => {
@@ -309,7 +309,7 @@ fn point(front: &Front, at: &str, buttons: u8, times: u32) -> Result<()> {
     Ok(())
 }
 
-fn drag(front: &Front, from: (f64, f64), to: (f64, f64)) -> Result<()> {
+fn drag(front: &Front, window: &Control, from: (f64, f64), to: (f64, f64)) -> Result<()> {
     const STEPS: u32 = 60;
     // As often as a good mouse says something.
     const PACE: Duration = Duration::from_micros(8333);
@@ -319,14 +319,19 @@ fn drag(front: &Front, from: (f64, f64), to: (f64, f64)) -> Result<()> {
     }
     let at = |step: u32, buttons| {
         let part = f64::from(step) / f64::from(STEPS);
-        front.pointer(Pointer {
+        let pointer = Pointer {
             x: from.0 + (to.0 - from.0) * part,
             y: from.1 + (to.1 - from.1) * part,
             width: picture.width.into(),
             height: picture.height.into(),
             buttons,
             ..Pointer::default()
-        });
+        };
+        // The same way as from the hand, because windows of the Mac follow it by themselves.
+        match window.get() {
+            Some(window) => window.pointer(pointer),
+            None => front.pointer(pointer),
+        }
     };
     let thread = Thread::current();
     // Otherwise macOS would wake it too late for this pace.

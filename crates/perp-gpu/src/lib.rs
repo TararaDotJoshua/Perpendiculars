@@ -10,10 +10,13 @@ mod egl;
 mod ffi;
 mod memory;
 mod metal;
+mod pulse;
 mod readback;
 mod screen;
 
 pub use cursor::Cursor;
+pub use metal::differences;
+pub use pulse::Pulse;
 pub use screen::{Part, Placement, Screen, native_window, refresh_rate};
 
 use ffi::{

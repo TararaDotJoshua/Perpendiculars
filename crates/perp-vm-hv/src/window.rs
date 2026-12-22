@@ -1,6 +1,6 @@
 //! The machine's window: shows the picture, and passes on the keyboard and the pointer.
 
-use crate::apart::{Apart, Desk};
+use crate::apart::{Apart, Desk, Ear};
 use crate::front::{Front, Pointer};
 use crate::keys;
 use crate::shortcuts::{Shortcuts, Step};
@@ -11,6 +11,7 @@ use objc2_foundation::{NSActivityOptions, NSProcessInfo, ns_string};
 use perp_agent_host::{Order, PointerWatcher, Watcher};
 use perp_devices::gpu::{self, Mode};
 use perp_gpu::{Cursor, Placement, Screen};
+use std::collections::HashSet;
 use std::error::Error;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,6 +28,9 @@ use winit::window::{Window, WindowId};
 const SETTLED: Duration = Duration::from_millis(300);
 /// How long the guest's windows may take before all that it shows comes in one.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// macOS changes the pointer without saying so, so it hears about it again. While many windows show
+/// something new, that takes up to 23 ms each time, and nothing else can happen meanwhile.
+const CURSOR_AGAIN: Duration = Duration::from_millis(100);
 
 pub struct Look {
     pub title: String,
@@ -65,6 +69,11 @@ impl WindowControl {
         let _ = self.0.send_event(News::MacShortcuts(is_on));
     }
 
+    /// As if the Mac's pointer were here, in the guest's pixels.
+    pub fn pointer(&self, pointer: Pointer) {
+        let _ = self.0.send_event(News::Hand(pointer));
+    }
+
     /// As if somebody pressed or let go of this key of the Mac.
     pub fn key(&self, usage: u8, pressed: bool) {
         let _ = self.0.send_event(News::Key(usage, pressed));
@@ -82,8 +91,19 @@ pub enum News {
     Apart(bool),
     MacShortcuts(bool),
     Key(u8, bool),
+    Hand(Pointer),
+    /// The Mac's screen has taken a picture, while the user moves a window.
+    Refreshed,
+    /// The guest's picture shows where the user has moved a window to.
+    Arrived,
     /// All of the guest's windows, from the front to the back. Nothing if they cannot be seen.
     Windows(Option<Vec<perp_agent_host::Window>>),
+    /// These windows are in the picture now. Some of them are empty so far.
+    Seen(Vec<perp_agent_host::Window>, HashSet<u64>),
+    /// The Mac has finished showing how windows change.
+    Settled,
+    /// This one is not empty any more.
+    Filled(u64),
     Ended(ExitCode),
 }
 
@@ -132,7 +152,10 @@ pub fn run(
         agent_shape: None,
         is_watched: false,
         cursor: None,
+        cursor_set: None,
         pointer: Pointer::default(),
+        buttons: 0,
+        ear: Ear::default(),
         wheel: 0.0,
         resized: None,
         exit: ExitCode::FAILURE,
@@ -185,7 +208,12 @@ struct App {
     is_watched: bool,
     /// It as the Mac's, and for how many pixels in a point it was made.
     cursor: Option<(Cursor, f64)>,
+    /// When macOS has last been told about it.
+    cursor_set: Option<Instant>,
     pointer: Pointer,
+    /// The ones that were down at last.
+    buttons: u8,
+    ear: Ear,
     shortcuts: Shortcuts,
     /// Parts of a wheel step that the guest has not seen yet.
     wheel: f64,
@@ -264,9 +292,19 @@ impl App {
         self.expected = None;
         self.close_apart();
         if let Some(desk) = desk {
-            let news = self.news.clone();
+            let (news, ear) = (self.news.clone(), self.ear.clone());
             let watcher: Watcher = Arc::new(move |windows| {
-                let _ = news.send_event(News::Windows(windows.map(<[_]>::to_vec)));
+                let windows = match windows {
+                    Some(windows) => match ear.hear(windows.to_vec()) {
+                        Some(windows) => Some(windows),
+                        None => return,
+                    },
+                    None => {
+                        ear.forget();
+                        None
+                    }
+                };
+                let _ = news.send_event(News::Windows(windows));
             });
             if self.view.is_none() && host.is_connected() {
                 self.expected = Some(Instant::now());
@@ -347,15 +385,15 @@ impl App {
         windows: Vec<perp_agent_host::Window>,
         main_thread: MainThreadMarker,
     ) -> Result<(), Box<dyn Error>> {
-        if self.apart.is_none() {
-            set_in_dock(true);
-            self.cursor = None;
-            self.apart = Some(Apart::new(&self.front, &self.news, desk)?);
+        if let Some(apart) = &mut self.apart {
+            return apart.arrange(events, windows, &HashSet::new(), main_thread);
         }
-        match &mut self.apart {
-            Some(apart) => apart.arrange(events, windows, main_thread),
-            None => Ok(()),
-        }
+        set_in_dock(true);
+        self.cursor = None;
+        let mut apart = Apart::new(&self.front, &self.news, &self.ear, desk)?;
+        let result = apart.arrange(events, windows, &HashSet::new(), main_thread);
+        self.apart = Some(apart);
+        result
     }
 
     /// What the guest should draw for the window.
@@ -439,8 +477,13 @@ impl App {
                 .or_else(Cursor::invisible);
             self.cursor = cursor.map(|cursor| (cursor, scale));
         }
-        if let Some((cursor, _)) = &self.cursor {
+        let is_recent = |set: Instant| set.elapsed() < CURSOR_AGAIN;
+        let can_wait = self.apart.is_some() && self.cursor_set.is_some_and(is_recent);
+        if let Some((cursor, _)) = &self.cursor
+            && !(can_wait && cursor.is_set(main_thread))
+        {
             cursor.set(main_thread);
+            self.cursor_set = Some(Instant::now());
         }
     }
 
@@ -474,14 +517,36 @@ impl App {
             && (0.0..self.pointer.height).contains(&self.pointer.y)
     }
 
+    /// The pointer is somewhere on the screen that the guest's windows share with the Mac's.
+    fn point(&mut self, pointer: Pointer) {
+        self.pointer = pointer;
+        // It looks the same until the user lets go.
+        if !self.apart.as_ref().is_some_and(Apart::is_dragging) {
+            self.show_cursor();
+        }
+        self.tell_pointer();
+    }
+
+    fn tell_pointer(&mut self) {
+        let pointer = self.pointer;
+        if self.apart.is_some()
+            && std::mem::replace(&mut self.buttons, pointer.buttons) != pointer.buttons
+            && let Some(host) = self.front.agent()
+        {
+            host.hurry();
+        }
+        if self.apart.as_mut().is_none_or(|apart| apart.point(pointer)) {
+            self.front.pointer(pointer);
+        }
+    }
+
     fn move_pointer(&mut self, position: PhysicalPosition<f64>) {
         if let Some(apart) = &self.apart {
-            self.pointer = Pointer {
-                buttons: self.pointer.buttons,
+            let buttons = self.pointer.buttons;
+            self.point(Pointer {
+                buttons,
                 ..apart.pointer()
-            };
-            self.show_cursor();
-            self.front.pointer(self.pointer);
+            });
             return;
         }
         let Some(view) = &self.view else { return };
@@ -581,7 +646,38 @@ impl ApplicationHandler<News> for App {
             }
             News::MacShortcuts(is_on) => self.shortcuts.is_on = is_on,
             News::Key(usage, pressed) => self.key(usage, pressed),
+            News::Hand(pointer) => self.point(pointer),
+            News::Settled => {
+                if let (Some(apart), Some(main_thread)) = (&mut self.apart, MainThreadMarker::new())
+                {
+                    apart.settled(main_thread);
+                }
+            }
+            News::Filled(id) => {
+                if let (Some(apart), Some(main_thread)) = (&mut self.apart, MainThreadMarker::new())
+                {
+                    apart.filled(id, main_thread);
+                }
+            }
+            News::Refreshed => {
+                if let Some(apart) = &self.apart {
+                    apart.show_drag();
+                }
+            }
+            News::Arrived => {
+                if let Some(next) = self.apart.as_mut().and_then(Apart::arrived) {
+                    self.front.pointer(next);
+                }
+            }
             News::Windows(windows) => self.set_windows(events, windows),
+            News::Seen(windows, empty) => {
+                if let (Some(apart), Some(main_thread)) = (&mut self.apart, MainThreadMarker::new())
+                    && apart.is_curious()
+                    && let Err(error) = apart.arrange(events, windows, &empty, main_thread)
+                {
+                    self.fail(events, error);
+                }
+            }
             News::Ended(exit) => {
                 self.exit = exit;
                 events.exit();
@@ -667,7 +763,7 @@ impl ApplicationHandler<News> for App {
                     }
                     ElementState::Released => self.pointer.buttons &= !button,
                 }
-                self.front.pointer(self.pointer);
+                self.tell_pointer();
             }
             WindowEvent::MouseWheel { delta, .. } => self.scroll(delta),
             _ => {}

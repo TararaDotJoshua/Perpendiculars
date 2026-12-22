@@ -93,6 +93,9 @@ pub enum ToGuest {
         #[serde(flatten)]
         order: windows::Order,
     },
+    /// The user has pressed a button of the mouse or let go of it, so a window may change now. The
+    /// host wants to hear about that before it can be seen.
+    Hurry,
     /// The host wants to know which programs there are. The agent opens a connection with this
     /// ticket. See [`apps`].
     Apps { ticket: u64 },

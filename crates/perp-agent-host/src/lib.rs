@@ -28,7 +28,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Windows;
 
 /// How long the agent may take for something that it does without anybody's help.
@@ -57,6 +57,8 @@ pub struct Host {
     /// Who waits for which connection.
     waiting: Mutex<HashMap<u64, SyncSender<BufReader<UnixStream>>>>,
     tickets: AtomicU64,
+    /// When the user has clicked last, or done something to a window.
+    touched: Mutex<Option<Instant>>,
 }
 
 /// Hears what the guest's pointer looks like, or that the host has nothing to draw: because a
@@ -99,6 +101,7 @@ impl Host {
             agent: Mutex::default(),
             waiting: Mutex::default(),
             tickets: AtomicU64::new(1),
+            touched: Mutex::default(),
         })
     }
 
@@ -163,7 +166,23 @@ impl Host {
 
     /// Returns false if there is nobody to ask.
     pub fn order_window(&self, id: u64, order: Order) -> bool {
+        self.touch();
         self.tell(&ToGuest::Window { id, order })
+    }
+
+    /// The user clicks. A window of the guest may change now.
+    pub fn hurry(&self) -> bool {
+        self.touch();
+        self.tell(&ToGuest::Hurry)
+    }
+
+    fn touch(&self) {
+        *lock(&self.touched) = Some(Instant::now());
+    }
+
+    /// How long ago the user has clicked, or done something to a window.
+    pub fn touched(&self) -> Option<Duration> {
+        lock(&self.touched).map(|touched| touched.elapsed())
     }
 
     /// Takes a connection of the guest.

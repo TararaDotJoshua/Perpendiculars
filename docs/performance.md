@@ -43,6 +43,15 @@ Windows 11 Pro (26H2) with the tools from its disc.
 | Taking a snapshot, and going back | 0.03 s and 0.05 s | A machine that is off, with a disk of 64 GB |
 | Making launchers for 71 programs | 3 s | |
 
+With separate windows, moving one very fast (up to 6,200 pixels a second, from side to side), measured on the Mac's
+screen at 120 Hz:
+
+| | Until 22 December | Now |
+|---|---|---|
+| Pictures where the window's content was at another place than its frame | 31% | None |
+| How far the window is from a smooth way, half of the time and at most for 95% of it | 11 and 45 pixels | 2 and 7 pixels |
+| How far it is behind the hand | | 20 ms |
+
 The start-up time and the first table come from separate runs for this page. The rest was measured while the program was being
 written, with test programs that are not in this repository.
 
